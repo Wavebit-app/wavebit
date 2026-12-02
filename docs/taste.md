@@ -110,18 +110,27 @@ These tests catch regressions. They are not proof about real listeners.
 - **DPP diversity:** MMR gets most of it for lists of 10.
 - **ListenBrainz and Last.fm similarity APIs:** they would send listening history to a third party.
 
-## Not wired in yet
+## In the app
 
-The engine, queue and group algorithms are built and tested. Still to do:
+- **Main process**:
+  - `src/main/taste/taste.ts` opens the engine on `taste.db` lazily and, once, carries over the listening totals wavebit kept before.
+  - It brings YouTube Music's full radio pool (`youtube/service.ts radioPool`) and library files.
+  - It answers `taste:*` IPC (`ipc/taste.ts`).
+  - It learns from Listen together's reactions and song changes (`party/party.ts`).
+  - `tasteRules.ts` holds the song key (one song across file, stream and video), the conversions, and the party signals. It is pure and tested.
+- **Player** (`renderer/features/player/player.ts`):
+  - Every song closes with an outcome (`shared/playOutcome.ts`, pure and tested): Next, Previous and a press in the queue are skips; an ending or crossfade finishes; a failure or going offline says nothing about taste.
+  - AutoPlay asks Taste first and falls back to plain radio.
+  - Two quick skips of suggestions start again.
+  - A quick skip clears that artist's other suggestions.
+  - Shuffle is Taste's, and smart shuffle mixes suggestions in (`queueRules.ts`).
+- **UI**:
+  - Reason lines in the queue and the party drawer (`SuggestionLine.tsx`, words in `reasonText.ts`).
+  - Made for you and Because you played on Home (`home/TasteShelves.tsx`), and Discovery Station ranked.
+  - Not for me and Less from … in song menus, with Undo.
+  - Settings › Playback › Suggestions, with the Not for me sheet and Clear.
 
-- recording outcomes in the player
-- the IPC
-- the Home shelves
-- "Not for me"
-- Settings
-- Listen together's wiring
-
-The UI waits for its design to be accepted. Later phases add audio similarity for files (`bliss-audio`) and item2vec.
+Later: audio similarity for files (`bliss-audio`, shown as a disabled setting), item2vec, and taste votes for Listen together (a protocol change).
 
 ## Sources
 
