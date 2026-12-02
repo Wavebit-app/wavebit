@@ -17,7 +17,9 @@ import {
   Radio,
   RefreshCw,
   Shuffle,
+  ThumbsDown,
   Trash2,
+  UserX,
   type LucideIcon,
 } from 'lucide-react';
 import type {
@@ -32,6 +34,7 @@ import {
 } from '../../../shared/schemas/spotify';
 import type { DownloadList } from '../../../shared/schemas/downloads';
 import type { YtItem } from '../../../shared/schemas/youtube';
+import { forLyricsSearch, primaryArtist } from '../../../shared/lrc';
 import { nav } from '../../app/router';
 import type { MenuAction, MenuSpec } from '../../design/ContextMenu';
 import { showDetails, type Details } from '../../design/DetailsSheet';
@@ -75,6 +78,44 @@ function playNext(tracks: Playable[], title: string) {
   // Each goes to the head of the list, so the last song goes first.
   [...tracks].reverse().forEach(player.playNext);
   toast(`“${title}” plays next`);
+}
+
+const fold = (text: string) => text.toLowerCase().trim();
+
+/**
+ * "Not for me": Taste never suggests the song (or its artist) again, and the
+ * matching suggestions already queued go. Undo, for 8 seconds, brings it back.
+ */
+async function notForMe(track: Playable, kind: 'song' | 'artist') {
+  const artist = primaryArtist(track.artist);
+  try {
+    const blocked = await api().taste.block({
+      kind,
+      title: track.title,
+      artist: track.artist,
+    });
+    const song = fold(forLyricsSearch(track.title));
+    player.dropSuggestions((t) =>
+      kind === 'artist'
+        ? fold(primaryArtist(t.artist)) === fold(artist)
+        : fold(forLyricsSearch(t.title)) === song &&
+          fold(primaryArtist(t.artist)) === fold(artist),
+    );
+    toast(
+      kind === 'artist'
+        ? `Suggestions won’t include ${artist}`
+        : `Suggestions won’t include “${track.title}”`,
+      {
+        timeout: 8_000,
+        actionProps: {
+          children: 'Undo',
+          onPress: () => void api().taste.unblock({ kind, key: blocked.key }),
+        },
+      },
+    );
+  } catch {
+    toast('Couldn’t save that. Try again.');
+  }
 }
 
 function addToQueue(tracks: Playable[], title: string) {
@@ -190,6 +231,22 @@ export function songMenu(track: Playable, o: SongMenuOptions = {}): MenuSpec {
       [
         album && action('album', 'Go to album', Disc3, album),
         artist && action('artist', 'Go to artist', MicVocal, artist),
+      ],
+      [
+        player.learning() &&
+          action('notforme', 'Not for me', ThumbsDown, () => {
+            void notForMe(track, 'song');
+          }),
+        player.learning() &&
+          !!track.artist &&
+          action(
+            'lessfrom',
+            `Less from ${primaryArtist(track.artist)}`,
+            UserX,
+            () => {
+              void notForMe(track, 'artist');
+            },
+          ),
       ],
       [
         o.saved &&
