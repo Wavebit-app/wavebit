@@ -1,4 +1,4 @@
-/** How the queue changes when a Play next song starts. Pure, so it can be tested. */
+/** How the queue changes when a Play next song starts, and which song AutoPlay grows from. Pure, so it can be tested. */
 
 export interface QueuePlace<T> {
   queue: T[];
@@ -28,4 +28,24 @@ export function startAdded<T>(place: QueuePlace<T>, track: T): QueuePlace<T> {
     order,
     autoplayStart: start !== null && start >= at ? start + 1 : start,
   };
+}
+
+/**
+ * The song AutoPlay's next songs grow from: the last one the listener
+ * actually kept (it counted as played) while it is still in the queue, else
+ * the last song queued. A seed already asked is passed over, so a run of
+ * skips still moves on.
+ */
+export function autoplaySeed<T>(
+  lastKept: T | null,
+  queue: readonly T[],
+  key: (track: T) => string,
+  asked: ReadonlySet<string>,
+): T | null {
+  const tail = queue.at(-1) ?? null;
+  const kept =
+    lastKept && queue.some((t) => key(t) === key(lastKept)) ? lastKept : null;
+  for (const seed of [kept, tail])
+    if (seed && !asked.has(key(seed))) return seed;
+  return null;
 }

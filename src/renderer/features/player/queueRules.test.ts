@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { startAdded } from './queueRules.ts';
+import { autoplaySeed, startAdded } from './queueRules.ts';
 
 test('a Play next song becomes the current song, right after the one before', () => {
   const next = startAdded(
@@ -48,4 +48,24 @@ test('with nothing playing, the song goes first', () => {
   assert.deepEqual(next.queue, ['x']);
   assert.equal(next.index, 0);
   assert.deepEqual(next.order, [0]);
+});
+
+const id = (s: string) => s;
+
+test('AutoPlay grows from the last song kept, not the last one queued', () => {
+  assert.equal(autoplaySeed('b', ['a', 'b', 'c'], id, new Set()), 'b');
+});
+
+test('a kept song no longer in the queue, or none kept, falls back to the tail', () => {
+  assert.equal(autoplaySeed('gone', ['a', 'b', 'c'], id, new Set()), 'c');
+  assert.equal(autoplaySeed(null, ['a', 'b', 'c'], id, new Set()), 'c');
+});
+
+test('a seed already asked is passed over', () => {
+  assert.equal(autoplaySeed('b', ['a', 'b', 'c'], id, new Set(['b'])), 'c');
+  assert.equal(
+    autoplaySeed('b', ['a', 'b', 'c'], id, new Set(['b', 'c'])),
+    null,
+  );
+  assert.equal(autoplaySeed(null, [], id, new Set()), null);
 });

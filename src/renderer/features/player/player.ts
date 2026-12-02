@@ -19,7 +19,7 @@ import { artUrl, trackUrl } from '../../lib/format';
 import { gainFor } from './gain';
 import { FLAT_BANDS, isSilent, soundTargets } from './audioEffects';
 import { newListen, REPORT_MS, tick } from './listenSampler';
-import { startAdded } from './queueRules';
+import { autoplaySeed, startAdded } from './queueRules';
 import {
   notePoint,
   parsePoints,
@@ -511,6 +511,10 @@ function prefetchNext(): void {
 
 /** Seeds already asked, so one that adds nothing isn't asked again (BitChord). */
 const askedSeeds = new Set<string>();
+/** The last song that counted as played: what AutoPlay grows from. */
+let lastKept: Playable | null = null;
+const seedKeyOf = (track: Playable) =>
+  track.stream?.videoId ?? `${track.title}|${track.artist}`;
 /** Everything played or suggested since launch, for Don't repeat songs. */
 const heardThisSession = new Set<string>();
 let extending = false;
@@ -525,17 +529,19 @@ function remaining(): number {
 
 /**
  * When fewer than three songs are left (repeat off, AutoPlay on), asks
- * YouTube Music for the last song's radio and appends it, as BitChord's
- * store does. A Spotify song or a file is found on YouTube Music first.
+ * YouTube Music for a song's radio and appends it, as BitChord's store does:
+ * the last song the listener kept, so AutoPlay follows what they enjoyed
+ * rather than drifting from a suggestion nobody heard yet; else the last
+ * song queued. A Spotify song or a file is found on YouTube Music first.
  */
 async function extendQueue(): Promise<void> {
   if (!state.autoplay || state.repeat !== 'off' || extending) return;
   // One device adds AutoPlay's songs for a whole party, or the same station goes out twice.
   if (doors && !doors.maySupply()) return;
   if (state.queue.length === 0 || remaining() >= 3) return;
-  const last = state.queue.at(-1)!;
-  const seedKey = last.stream?.videoId ?? `${last.title}|${last.artist}`;
-  if (askedSeeds.has(seedKey)) return;
+  const last = autoplaySeed(lastKept, state.queue, seedKeyOf, askedSeeds);
+  if (!last) return;
+  const seedKey = seedKeyOf(last);
   askedSeeds.add(seedKey);
   extending = true;
   try {
@@ -581,7 +587,9 @@ async function extendQueue(): Promise<void> {
     persist();
     doors?.intent();
   } catch {
-    // No radio this time; the queue simply ends.
+    // No radio this time; the queue simply ends. The seed may be asked
+    // again (offline now, back later), unlike one that added nothing.
+    askedSeeds.delete(seedKey);
   } finally {
     extending = false;
   }
@@ -1335,6 +1343,7 @@ function countListening(): void {
   // played once it can be picked up again, and moves up when it counts.
   const resumable =
     recentFor !== track.id && listening.heard >= RESUME_AFTER_S * 1000;
+  if (counted) lastKept = track;
   if (counted || resumable) {
     recentFor = track.id;
     void window.wavebit.library.played(listenedSong).catch(() => {});
