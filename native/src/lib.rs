@@ -7,6 +7,7 @@ mod library;
 mod matcher;
 mod party;
 mod tags;
+mod taste;
 
 use napi::{Error, Status};
 use napi_derive::napi;
@@ -14,6 +15,7 @@ use napi_derive::napi;
 pub use cache::Cache;
 pub use discord::DiscordPresence;
 pub use library::Library;
+pub use taste::Taste;
 
 #[napi]
 pub fn native_version() -> String {

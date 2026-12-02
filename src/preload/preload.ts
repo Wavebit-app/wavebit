@@ -155,6 +155,20 @@ const api: WavebitApi = {
     retry: () => invoke(Channels.discordRetry),
     setPrivate: (on) => invoke(Channels.discordSetPrivate, on),
   },
+  taste: {
+    played: (report) => invoke(Channels.tastePlayed, report),
+    next: (request) => invoke(Channels.tasteNext, request),
+    home: () => invoke(Channels.tasteHome),
+    mix: (id) => invoke(Channels.tasteMix, { id }),
+    discover: () => invoke(Channels.tasteDiscover),
+    block: (request) => invoke(Channels.tasteBlock, request),
+    unblock: (request) => invoke(Channels.tasteUnblock, request),
+    blocked: () => invoke(Channels.tasteBlocked),
+    stats: () => invoke(Channels.tasteStats),
+    clear: () => invoke(Channels.tasteClear),
+    shuffle: (request) => invoke(Channels.tasteShuffle, request),
+    keep: (request) => invoke(Channels.tasteKeep, request),
+  },
   on(event, listener) {
     if (!EVENT_NAMES.includes(event as EventName))
       throw new Error(`Unknown event ${event}`);

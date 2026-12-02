@@ -25,6 +25,7 @@ import { fromHistory, fromLocal, player } from '../player/player';
 import { SearchBox } from '../search/SearchBox';
 import { YouTubeShelves } from '../youtube/YouTube';
 import { SpotifyShelves } from './SpotifyShelves';
+import { TasteShelves } from './TasteShelves';
 import { TopPicks } from './TopPicks';
 
 /** A four-row song shelf: any song plays the whole shelf from there. */
@@ -136,6 +137,7 @@ export function HomePage() {
         <>
           {!hide?.hideTopPicks && <TopPicks picks={null} name={name} />}
           {!hide?.hideRecentlyPlayed && <RecentlyPlayed local={[]} />}
+          <TasteShelves />
           <SpotifyShelves />
           <YouTubeShelves />
         </>
@@ -151,6 +153,7 @@ export function HomePage() {
           {!hide?.hideRecentlyPlayed && (
             <RecentlyPlayed local={feed.recentlyPlayed} />
           )}
+          <TasteShelves />
           <SpotifyShelves />
           <YouTubeShelves />
           {feed.recentAlbums.length > 0 && (

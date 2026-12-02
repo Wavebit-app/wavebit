@@ -22,7 +22,10 @@ import {
   useSpotifyStatus,
   useUpdateSettings,
   useRefreshSpotify,
+  useTasteBlocked,
+  useTasteStats,
 } from '../../lib/queries';
+import { count } from '../../lib/format';
 import { useSizeClass } from '../../lib/useBreakpoint';
 import { useMotion } from '../../lib/useTheme';
 import { SETTINGS_SECTIONS } from '../../layouts/Sidebar';
@@ -37,6 +40,7 @@ import { EqualizerSheet } from './EqualizerSheet';
 import { YouTubeSection } from './YouTubeSection';
 import { DiscordSection } from './DiscordSection';
 import { LyricsSourcesSheet } from './LyricsSourcesSheet';
+import { NotForMeSheet } from './NotForMeSheet';
 import { AccentSwatches, ThemeCards } from './pickers';
 import { RuntimeTable } from './RuntimeTable';
 import { Group, LinkRow, Row, SettingSwitch } from './rows';
@@ -389,7 +393,6 @@ const SPEEDS: PlaybackSpeed[] = [0.5, 0.75, 1, 1.25, 1.5, 2];
 function Playback() {
   const s = useSettings().data!;
   const update = useUpdateSettings();
-  const autoplay = usePlayer((p) => p.autoplay);
   const sleep = usePlayer((p) => p.sleep);
   const sleepAt = usePlayer((p) => p.sleepAt);
   const [equalizer, setEqualizer] = useState(false);
@@ -513,21 +516,8 @@ function Playback() {
           isSelected={s.closeToTray}
           onChange={(closeToTray) => update.mutate({ closeToTray })}
         />
-        <SettingSwitch
-          id="autoplay"
-          isSelected={autoplay}
-          onChange={() => player.toggleAutoplay()}
-        />
-        <SettingSwitch
-          id="dontRepeatSongs"
-          description={
-            autoplay ? undefined : 'Only applies while AutoPlay is on.'
-          }
-          isSelected={s.dontRepeatSongs}
-          isDisabled={!autoplay}
-          onChange={(dontRepeatSongs) => update.mutate({ dontRepeatSongs })}
-        />
       </Group>
+      <Suggestions />
       <Group title="Offline">
         <SettingSwitch
           id="keepOffline"
@@ -540,6 +530,100 @@ function Playback() {
         />
       </Group>
     </>
+  );
+}
+
+/** Settings › Playback › Suggestions: AutoPlay and Taste (docs/taste.md). */
+function Suggestions() {
+  const s = useSettings().data!;
+  const update = useUpdateSettings();
+  const autoplay = usePlayer((p) => p.autoplay);
+  const blocked = useTasteBlocked().data ?? [];
+  const stats = useTasteStats().data;
+  const [sheet, setSheet] = useState(false);
+  const [confirm, setConfirm] = useState(false);
+  const learning = s.learnFromListening;
+  const artists = blocked.filter((b) => b.kind === 'artist').length;
+  const songs = blocked.length - artists;
+  return (
+    <Group title="Suggestions">
+      <SettingSwitch
+        id="autoplay"
+        isSelected={autoplay}
+        onChange={() => player.toggleAutoplay()}
+      />
+      <SettingSwitch
+        id="learnFromListening"
+        isSelected={learning}
+        onChange={(learnFromListening) => update.mutate({ learnFromListening })}
+      />
+      <SettingSwitch
+        id="soundAlike"
+        isSelected={false}
+        isDisabled
+        onChange={() => {}}
+      />
+      <SettingSwitch
+        id="smartShuffle"
+        description={
+          learning ? undefined : 'Only while wavebit learns from what you play.'
+        }
+        isSelected={s.smartShuffle && learning}
+        isDisabled={!learning}
+        onChange={(smartShuffle) => update.mutate({ smartShuffle })}
+      />
+      <SettingSwitch
+        id="dontRepeatSongs"
+        description={
+          autoplay ? undefined : 'Only applies while AutoPlay is on.'
+        }
+        isSelected={s.dontRepeatSongs}
+        isDisabled={!autoplay}
+        onChange={(dontRepeatSongs) => update.mutate({ dontRepeatSongs })}
+      />
+      <LinkRow
+        id="notForMe"
+        hint={
+          blocked.length === 0
+            ? 'Nothing yet.'
+            : [
+                songs > 0 && count(songs, 'song'),
+                artists > 0 && count(artists, 'artist'),
+              ]
+                .filter(Boolean)
+                .join(' and ') + '. Choose one to bring it back.'
+        }
+        onPress={() => setSheet(true)}
+      />
+      <NotForMeSheet isOpen={sheet} onOpenChange={setSheet} />
+      <Row
+        id="tasteLearned"
+        hint={
+          stats
+            ? `${count(stats.listens, 'listen')} · ${count(stats.songs, 'song')} · ${count(stats.artists, 'artist')}`
+            : undefined
+        }
+      >
+        <Button
+          size="sm"
+          variant={confirm ? 'danger' : 'danger-soft'}
+          onPress={() => {
+            if (!confirm) {
+              setConfirm(true);
+              setTimeout(() => setConfirm(false), 4_000);
+              return;
+            }
+            setConfirm(false);
+            void window.wavebit.taste
+              .clear()
+              .then(() => toast('wavebit forgot what it learned'))
+              .catch(() => toast('Couldn’t clear. Try again.'));
+          }}
+        >
+          {confirm ? 'Clear everything' : 'Clear'}
+        </Button>
+      </Row>
+    </Group>
   );
 }
 

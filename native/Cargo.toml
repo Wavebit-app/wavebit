@@ -55,3 +55,8 @@ lto = true
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
+
+# Taste's simulated listener (src/taste/sim.rs) runs 35 listener-months;
+# optimised test builds keep `npm run native:test` quick.
+[profile.test]
+opt-level = 2

@@ -113,6 +113,61 @@ export declare class Party {
   sync(): void
 }
 
+export declare class Taste {
+  constructor(path: string)
+  /**
+   * Learns from one listen. True when AutoPlay should drop the songs it
+   * queued and start again from what the listener last kept.
+   */
+  record(listen: TasteListen): boolean
+  /** Learns which songs and artists a YouTube radio puts together. */
+  pool(seed: TasteSong, members: Array<TasteSong>, at: number): void
+  /** What to play next, best first, each with its reason. */
+  next(req: TasteRequest): Array<TastePick>
+  /** The song "Because you played" is about, or null. */
+  becauseSeed(now: number, skip: Array<string>): TasteSong | null
+  /** The listener's mixes: one per taste community, with songs to start from. */
+  mixes(now: number): Array<TasteMix>
+  /** "Not for me": `kind` is song or artist, `key` its key. */
+  block(kind: string, key: string, at: number): void
+  /**
+   * Undoes "Not for me". The artist's extra dislike stays until it fades,
+   * so it is replayed fresh from the log.
+   */
+  unblock(kind: string, key: string): void
+  /**
+   * A shuffled order for a list: each artist spread through it, songs
+   * heard lately towards the end. Returns indices into `songs`.
+   */
+  shuffle(songs: Array<TasteShuffleSong>, now: number, seed: number): Array<number>
+  /**
+   * For each of Taste's queued songs (by key), whether it still belongs
+   * after the listener's latest skips and "Not for me".
+   */
+  keepQueued(keys: Array<string>, now: number): Array<boolean>
+  /**
+   * What the party saw a member do: "started", "skipped" or
+   * "reaction:<id>" with an id from `PARTY_REACTIONS`.
+   */
+  partySignal(memberId: string, song: TasteSong, signal: string): void
+  /** The party's next songs, picked fairly for everyone in the room. */
+  partyPick(req: TastePartyRequest): Array<TastePartyPick>
+  /**
+   * The song the party's next radio should grow from: one loved by the
+   * member the room has served least. Null until someone has loved one.
+   */
+  partySeed(present: Array<string>): string | null
+  /** Forgets the party: called when leaving or when it ends. */
+  partyEnd(): void
+  /** What Taste knows about a song, by its key. */
+  song(key: string): TasteSong | null
+  /** Everything marked "Not for me", artists first, with names to show. */
+  blocked(): Array<TasteBlocked>
+  stats(): TasteStats
+  /** Forgets everything Taste learned. */
+  clear(): void
+}
+
 export interface AlbumDetail {
   album: AlbumSummary
   format: string
@@ -324,6 +379,113 @@ export interface SongTags {
   cover?: Buffer
   coverMime?: string
   lyrics?: string
+}
+
+export interface TasteBlocked {
+  /** song or artist. */
+  kind: string
+  key: string
+  name: string
+}
+
+export interface TasteListen {
+  song: TasteSong
+  /** finished, played, skipped_late, skipped_early, replayed, failed or imported. */
+  outcome: string
+  /** listener, taste, party or imported. */
+  source: string
+  /** Seconds since the Unix epoch. */
+  at: number
+  /** The listener's local hour, 0–23. */
+  hour: number
+  weekend: boolean
+  /** For imported totals: the plays they stand for. */
+  plays?: number
+}
+
+export interface TasteMix {
+  id: number
+  artists: Array<string>
+  seeds: Array<TasteSong>
+}
+
+export interface TastePartyMember {
+  id: string
+  /** This device's own listener, scored by their own Taste. */
+  own: boolean
+}
+
+export interface TastePartyPick {
+  song: TasteSong
+  /** The member this one is most for, when clearly one: "for Ana". */
+  forMember?: string
+}
+
+export interface TastePartyRequest {
+  /** Who is in the room and connected. */
+  members: Array<TastePartyMember>
+  /** The seed's YouTube radio, in YouTube's order. */
+  radio: Array<TasteSong>
+  /** Song keys already in the party's queue or played. */
+  exclude: Array<string>
+  limit: number
+  now: number
+}
+
+export interface TastePick {
+  song: TasteSong
+  score: number
+  /** because, artist, time, rediscover, new or library. */
+  reason: string
+  about?: string
+  isNew: boolean
+}
+
+export interface TasteRequest {
+  /** autoplay, discover, because or mix. */
+  mode: string
+  /** The mix's id, for mode "mix". */
+  mix?: number
+  seeds: Array<string>
+  radio: Array<TasteSong>
+  locals: Array<TasteSong>
+  exclude: Array<string>
+  available?: Array<string>
+  offline: boolean
+  limit: number
+  now: number
+  hour: number
+  weekend: boolean
+  /** Same seed, same answer: the day for mixes, the session for AutoPlay. */
+  seed: number
+}
+
+export interface TasteShuffleSong {
+  key: string
+  artistKey: string
+}
+
+/** A song as the main process describes it. */
+export interface TasteSong {
+  key: string
+  id: string
+  title: string
+  artist: string
+  artistKey: string
+  album: string
+  albumKey?: string
+  artwork?: string
+  durationMs: number
+  videoId?: string
+  isFile: boolean
+}
+
+export interface TasteStats {
+  listens: number
+  songs: number
+  artists: number
+  /** Suggestions the scorer has learned from. */
+  trained: number
 }
 
 export interface TopPicks {

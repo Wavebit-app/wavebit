@@ -117,6 +117,18 @@ export const Channels = {
   discordPublish: 'discord:publish',
   discordRetry: 'discord:retry',
   discordSetPrivate: 'discord:setPrivate',
+  tastePlayed: 'taste:played',
+  tasteNext: 'taste:next',
+  tasteHome: 'taste:home',
+  tasteMix: 'taste:mix',
+  tasteDiscover: 'taste:discover',
+  tasteBlock: 'taste:block',
+  tasteUnblock: 'taste:unblock',
+  tasteBlocked: 'taste:blocked',
+  tasteStats: 'taste:stats',
+  tasteClear: 'taste:clear',
+  tasteShuffle: 'taste:shuffle',
+  tasteKeep: 'taste:keep',
 } as const;
 
 /** Every event the main process may push to the renderer. */
@@ -136,6 +148,8 @@ export const Events = {
   partyOpen: 'party:open',
   partyReaction: 'party:reaction',
   discordStatus: 'discord:statusChanged',
+  /** Taste learned something: Home's shelves and Settings' counts are stale. */
+  tasteChanged: 'taste:changed',
 } as const;
 
 export type EventName = (typeof Events)[keyof typeof Events];

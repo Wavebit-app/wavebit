@@ -429,17 +429,49 @@ export const SETTINGS: SettingEntry[] = [
       'Closing the window leaves the music playing. Quit from the tray icon or File › Quit.',
       'background minimise',
     ],
+  ]),
+  ...group('playback', 'Suggestions', [
     [
       'autoplay',
       'AutoPlay',
-      'When the queue ends, keeps playing similar music.',
+      'When the queue ends, keeps playing music like yours.',
       'radio suggestions continue',
+    ],
+    [
+      'learnFromListening',
+      'Learn from what I play',
+      'AutoPlay and your mixes follow what you finish and skip. What it learns stays on this computer.',
+      'taste recommendations history skip finish privacy',
+    ],
+    [
+      'soundAlike',
+      'Find songs that sound alike',
+      'Coming in a later version: listens to your files once so Discovery can suggest ones you’ve never played.',
+      'audio analysis similar library discovery',
+    ],
+    [
+      'smartShuffle',
+      'Smart shuffle in the shuffle button',
+      'A third press of shuffle mixes suggestions into your list, one after every three songs.',
+      'shuffle recommendations mix suggestions',
     ],
     [
       'dontRepeatSongs',
       'Don’t repeat songs',
       'AutoPlay won’t suggest a song already played or suggested since you opened wavebit.',
       'radio suggestions session duplicate',
+    ],
+    [
+      'notForMe',
+      'Not for me',
+      'Songs and artists left out of suggestions. Choose one to bring it back.',
+      'blocked hidden dislike thumbs down artist',
+    ],
+    [
+      'tasteLearned',
+      'What wavebit learned',
+      'Clear forgets every listen, mix and Not for me. Library’s listening cards keep their totals.',
+      'clear forget reset taste history privacy',
     ],
   ]),
   ...group('playback', 'Offline', [

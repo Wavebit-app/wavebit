@@ -43,7 +43,11 @@ const STATION = {
 } as const;
 
 async function playStation(query: StationQuery, title: string) {
-  const tracks = await window.wavebit.library.station(query);
+  // Discovery is ranked by Taste: never-played files closest to the listener first.
+  const tracks =
+    query.kind === 'discovery'
+      ? await window.wavebit.taste.discover()
+      : await window.wavebit.library.station(query);
   if (tracks.length) player.playList(tracks.map(fromLocal), 0, title);
 }
 
@@ -273,7 +277,7 @@ export function TopPicks({
         kind="discovery"
         eyebrow="Made for You"
         title="Discovery Station"
-        line="Songs you haven’t played yet"
+        line="Never played, picked for you"
       />,
     );
   if (picks && picks.forgotten >= MIN_STATION)

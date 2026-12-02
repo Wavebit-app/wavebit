@@ -29,3 +29,8 @@ export function recordListened(report: Listened): void {
 export function listeningSummary(): ListeningSummary {
   return summarize(Object.values(store().get('songs')));
 }
+
+/** Every song's all-time listening, for Taste's first start. */
+export function listeningRows(): ListenRow[] {
+  return Object.values(store().get('songs'));
+}

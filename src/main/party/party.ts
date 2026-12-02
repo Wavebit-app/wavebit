@@ -32,6 +32,7 @@ import {
 import { shut, stillShut } from './doorRules';
 import { type Helper, helperPath, startHelper } from './p2p';
 import { hostReach, newSecret, p2pLink, safetyNumber } from './p2pRules';
+import { onPartyReaction, onPartySession } from '../taste/taste';
 
 /**
  * Listen together, the main process's part: who this device joins as, which
@@ -118,6 +119,7 @@ function party(): Party {
     (json: string) => {
       const before = session;
       session = JSON.parse(json) as PartySession;
+      onPartySession(before, session);
       // Removed by the host: that party's door stays shut to this device for a day.
       if (before.code && !session.code && session.error?.code === 'kicked')
         store().set('shut', shut(store().get('shut'), before.code, Date.now()));
@@ -256,6 +258,11 @@ function inviteHost(held: NonNullable<typeof invite>): string {
   return held.peer
     ? `a computer · ${safetyNumber(held.peer.peer)}`
     : hostOf(held.server ?? server());
+}
+
+/** The party as the Rust session last reported it, for Taste's picks. */
+export function partySession(): PartySession {
+  return session;
 }
 
 export function partyState(): PartyState {
@@ -521,6 +528,8 @@ function passReaction(reaction: PartyReaction): void {
   if (!enabled() || !session.code) return;
   if (!(PARTY_REACTIONS as readonly string[]).includes(reaction.reaction))
     return;
+  // Taste learns from every reaction, shown or not, for this party only.
+  onPartyReaction(reaction, session);
   if (!reaction.mine && !readSettings().partyShowReactions) return;
   emit(Events.partyReaction, reaction);
 }
