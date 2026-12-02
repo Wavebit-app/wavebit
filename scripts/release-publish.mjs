@@ -1,8 +1,10 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readdirSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { releaseBody } from './release-notes.mjs';
+import { parsePlatforms } from './release-platforms.mjs';
+import { verifiedAssets } from './release-verify.mjs';
 
 const gh = (...args) =>
   execFileSync('gh', args, {
@@ -14,36 +16,12 @@ const tag = process.env.RELEASE_TAG;
 const sha = process.env.GITHUB_SHA;
 if (!/^v?\d+\.\d+\.\d+$/.test(tag ?? '') || !/^[a-f0-9]{40}$/.test(sha ?? ''))
   throw new Error('Invalid release context');
-const entries = readdirSync('release-assets', { withFileTypes: true });
-const invalid = entries
-  .filter((entry) => !entry.isFile() || !/^[a-zA-Z0-9._+-]+$/.test(entry.name))
-  .map((entry) => entry.name);
-if (invalid.length > 0)
-  throw new Error(`Unexpected release asset entries: ${invalid.join(', ')}`);
-const names = entries.map((entry) => entry.name).sort();
-const expected = ['win32-x64', 'linux-x64', 'darwin-arm64'];
-const verified = new Set();
-for (const target of expected) {
-  const checksum = names.find((name) =>
-    name.startsWith(`SHA256SUMS-${target}-`),
-  );
-  if (!checksum) throw new Error(`Missing checksums for ${target}`);
-  for (const line of readFileSync(path.join('release-assets', checksum), 'utf8')
-    .trim()
-    .split('\n')) {
-    const match = /^([a-f0-9]{64})  ([a-zA-Z0-9._+-]+)$/.exec(line);
-    if (!match || !names.includes(match[2]))
-      throw new Error('Invalid checksum manifest');
-    const digest = createHash('sha256')
-      .update(readFileSync(path.join('release-assets', match[2])))
-      .digest('hex');
-    if (digest !== match[1]) throw new Error(`Checksum mismatch: ${match[2]}`);
-    verified.add(match[2]);
-  }
-  verified.add(checksum);
-}
-if (names.some((name) => !verified.has(name)))
-  throw new Error('Unverified release asset');
+// Windows and Linux always; macOS too unless release-gate.mjs found no Mac
+// free, in which case release-mac.yml adds it to this release later.
+const names = verifiedAssets(
+  'release-assets',
+  parsePlatforms(process.env.RELEASE_PLATFORMS),
+);
 const pages = JSON.parse(
   gh(
     'api',

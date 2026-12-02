@@ -13,6 +13,18 @@ on:
         description: Upload installers for the separate release publisher
         type: boolean
         default: false
+      platforms:
+        description: JSON list of platforms to build; empty builds all three
+        type: string
+        default: ''
+      ref:
+        description: Commit to build; empty builds the one that started the run
+        type: string
+        default: ''
+      checks:
+        description: Run lint, typecheck and tests too
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -20,11 +32,14 @@ permissions:
 jobs:
   checks:
     name: Lint, typecheck and tests
+    # Pull requests have no inputs (a missing one reads as false), so they always run it.
+    if: github.event_name == 'pull_request' || inputs.checks
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -42,24 +57,19 @@ jobs:
 
   build:
     name: Package (${{ matrix.platform }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.platform == 'win32-x64' && 'windows-2022' || matrix.platform == 'linux-x64' && 'ubuntu-24.04' || 'macos-15' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: windows-2022
-            platform: win32-x64
-          - os: ubuntu-24.04
-            platform: linux-x64
-          - os: macos-15
-            platform: darwin-arm64
+        platform: ${{ fromJSON(inputs.platforms != '' && inputs.platforms || '["win32-x64","linux-x64","darwin-arm64"]') }}
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
