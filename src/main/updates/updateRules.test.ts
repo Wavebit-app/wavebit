@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   errorKind,
+  isMissingManifest,
   isNewer,
   isUnsignedMacError,
   nextLaunchState,
@@ -57,4 +58,16 @@ test('tells an unsigned macOS refusal from other errors', () => {
 test('names network failures', () => {
   assert.equal(errorKind('net::ERR_INTERNET_DISCONNECTED'), 'network');
   assert.equal(errorKind('HttpError: 404'), 'failed');
+});
+
+test('a release whose files for this platform are still coming is not an error', () => {
+  assert.equal(
+    isMissingManifest(
+      'Cannot find latest-mac.yml in the latest release artifacts (https://github.com/Wavebit-app/wavebit/releases/download/v1.11.0/latest-mac.yml): HttpError: 404',
+    ),
+    true,
+  );
+  assert.equal(isMissingManifest('HttpError: 404 latest-linux.yml'), true);
+  assert.equal(isMissingManifest('net::ERR_INTERNET_DISCONNECTED'), false);
+  assert.equal(isMissingManifest('HttpError: 404 Not Found'), false);
 });
