@@ -18,6 +18,7 @@ import { emit } from '../ipc/handle';
 import { onSettingsChange, readSettings } from '../services/settings';
 import {
   errorKind,
+  isMissingManifest,
   isUnsignedMacError,
   nextLaunchState,
   type LaunchState,
@@ -187,6 +188,15 @@ function failed(error: unknown): void {
     isUnsignedMacError(message)
   ) {
     set({ state: 'manual', error: undefined });
+    return;
+  }
+  if (isMissingManifest(message)) {
+    set({
+      state: 'up-to-date',
+      version: undefined,
+      error: undefined,
+      checkedAt: Date.now(),
+    });
     return;
   }
   set({ state: 'error', error: errorKind(message), checkedAt: Date.now() });

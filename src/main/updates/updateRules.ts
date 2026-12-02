@@ -33,6 +33,19 @@ export function isUnsignedMacError(message: string): boolean {
   return /code signature|did not pass validation|not signed/i.test(message);
 }
 
+/**
+ * The newest release has no update manifest for this platform yet: a release
+ * goes out for Windows and Linux when GitHub has no Mac free, and the Mac files
+ * follow (.github/workflows/release-mac.yml). Nothing to install, so nothing
+ * went wrong.
+ */
+export function isMissingManifest(message: string): boolean {
+  return (
+    /latest(?:-mac|-linux)?\.yml/i.test(message) &&
+    /404|cannot find|not found/i.test(message)
+  );
+}
+
 export function errorKind(message: string): 'network' | 'failed' {
   return /net::|ENOTFOUND|ETIMEDOUT|ECONN|EAI_AGAIN|socket|timeout/i.test(
     message,
