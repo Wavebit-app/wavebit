@@ -19,6 +19,7 @@ import { artUrl, trackUrl } from '../../lib/format';
 import { gainFor } from './gain';
 import { FLAT_BANDS, isSilent, soundTargets } from './audioEffects';
 import { newListen, REPORT_MS, tick } from './listenSampler';
+import { startAdded } from './queueRules';
 import {
   notePoint,
   parsePoints,
@@ -595,9 +596,30 @@ function shuffledIndices(list: number[]): number[] {
   return out;
 }
 
+/** A Play next song that starts joins the list as the current song. */
+function startAddedSong(track: Playable): void {
+  const place = startAdded(
+    {
+      queue: state.queue,
+      index: state.index,
+      order,
+      autoplayStart: state.autoplayStart,
+    },
+    track,
+  );
+  order = place.order;
+  set({
+    queue: place.queue,
+    index: place.index,
+    autoplayStart: place.autoplayStart,
+  });
+}
+
 function becomeCurrent(track: Playable, index: number | null): void {
-  if (index === null) set({ upNext: state.upNext.slice(1) });
-  else set({ index });
+  if (index === null) {
+    set({ upNext: state.upNext.slice(1) });
+    startAddedSong(track);
+  } else set({ index });
   set({ duration: track.durationMs / 1000, error: false });
   updateMediaSession(track);
   if (isFile(track.id))
@@ -1572,8 +1594,10 @@ export const player = {
       A().el.pause();
       return;
     }
-    if (next.index === null) set({ upNext: state.upNext.slice(1) });
-    else set({ index: next.index });
+    if (next.index === null) {
+      set({ upNext: state.upNext.slice(1) });
+      startAddedSong(next.track);
+    } else set({ index: next.index });
     load(next.track, true);
   },
   previous(): void {
@@ -1697,6 +1721,7 @@ export const player = {
     const track = state.upNext[at];
     if (!track) return;
     set({ upNext: state.upNext.slice(at + 1) });
+    startAddedSong(track);
     load(track, true, resumeAt(track));
   },
   toggleAutoplay(): void {
