@@ -26,6 +26,8 @@ pub struct Song {
     pub artist: String,
     pub artist_key: String,
     pub album: String,
+    /// A library album, for Go to album.
+    pub album_key: Option<String>,
     pub artwork: Option<String>,
     pub duration_ms: u32,
     pub video_id: Option<String>,
@@ -63,7 +65,7 @@ pub struct Request {
     pub locals: Vec<Song>,
     /// Song keys already queued or heard this session.
     pub exclude: Vec<String>,
-    /// While offline: only these keys (and files) can play.
+    /// While offline: only these song keys or video ids (and files) can play.
     pub available: Option<Vec<String>>,
     pub offline: bool,
     pub limit: usize,
@@ -692,9 +694,10 @@ impl Model {
                 && !self.shut_out(*s, now)
                 && (!req.offline
                     || meta.is_file
-                    || available
-                        .as_ref()
-                        .is_some_and(|a| a.contains(meta.key.as_str())))
+                    || available.as_ref().is_some_and(|a| {
+                        a.contains(meta.key.as_str())
+                            || meta.video_id.as_deref().is_some_and(|v| a.contains(v))
+                    }))
                 && mix.is_none_or(|c| comm.get(&artist).is_none_or(|own| *own == c))
         });
 
@@ -879,6 +882,39 @@ impl Model {
                 !artist.is_some_and(|p| p.early_skips_since(now - 3_600) > 0 && p.taste(now) < 0.0)
             })
             .collect()
+    }
+
+    /// What Taste knows about a song, by its key.
+    pub fn song(&self, key: &str) -> Option<&Song> {
+        self.meta.get(&self.songs.get(key)?)
+    }
+
+    /// Everything "Not for me", with a name to show: (is artist, key, name).
+    pub fn blocked(&self) -> Vec<(bool, String, String)> {
+        let mut out: Vec<(bool, String, String)> = vec![];
+        for id in &self.blocked_artists {
+            let key = self.artists.keys[*id as usize].clone();
+            let name = self
+                .artist_name
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| key.clone());
+            out.push((true, key, name));
+        }
+        for id in &self.blocked_songs {
+            let key = self.songs.keys[*id as usize].clone();
+            let name = self
+                .meta
+                .get(id)
+                .map_or_else(|| key.clone(), |m| format!("{} · {}", m.title, m.artist));
+            out.push((false, key, name));
+        }
+        out.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .reverse()
+                .then(a.2.to_lowercase().cmp(&b.2.to_lowercase()))
+        });
+        out
     }
 
     /// This listener's lean towards a song, −1..1, for picking in a party.

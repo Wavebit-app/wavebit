@@ -54,7 +54,8 @@ CREATE TABLE IF NOT EXISTS songs (
   artwork TEXT,
   duration_ms INTEGER NOT NULL,
   video_id TEXT,
-  is_file INTEGER NOT NULL
+  is_file INTEGER NOT NULL,
+  album_key TEXT
 );
 CREATE TABLE IF NOT EXISTS events (
   seq INTEGER PRIMARY KEY,
@@ -89,6 +90,7 @@ pub struct TasteSong {
     pub artist: String,
     pub artist_key: String,
     pub album: String,
+    pub album_key: Option<String>,
     pub artwork: Option<String>,
     pub duration_ms: u32,
     pub video_id: Option<String>,
@@ -104,6 +106,7 @@ impl From<TasteSong> for Song {
             artist: s.artist,
             artist_key: s.artist_key,
             album: s.album,
+            album_key: s.album_key,
             artwork: s.artwork,
             duration_ms: s.duration_ms,
             video_id: s.video_id,
@@ -121,6 +124,7 @@ impl From<Song> for TasteSong {
             artist: s.artist,
             artist_key: s.artist_key,
             album: s.album,
+            album_key: s.album_key,
             artwork: s.artwork,
             duration_ms: s.duration_ms,
             video_id: s.video_id,
@@ -209,9 +213,11 @@ pub struct TastePartyPick {
 }
 
 #[napi(object)]
-pub struct TasteSlot {
-    pub from_list: bool,
-    pub index: u32,
+pub struct TasteBlocked {
+    /// song or artist.
+    pub kind: String,
+    pub key: String,
+    pub name: String,
 }
 
 #[napi(object)]
@@ -257,22 +263,24 @@ fn song_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Song> {
         duration_ms: row.get(7)?,
         video_id: row.get(8)?,
         is_file: row.get(9)?,
+        album_key: row.get(10)?,
     })
 }
 
 /// Keeps a file's row over its stream's, as the model does.
 fn save_song(conn: &Connection, s: &Song) -> rusqlite::Result<()> {
     conn.prepare_cached(
-        "INSERT INTO songs (key, id, title, artist, artist_key, album, artwork, duration_ms, video_id, is_file)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+        "INSERT INTO songs (key, id, title, artist, artist_key, album, artwork, duration_ms, video_id, is_file, album_key)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
          ON CONFLICT(key) DO UPDATE SET id = excluded.id, title = excluded.title, artist = excluded.artist,
            artist_key = excluded.artist_key, album = excluded.album, artwork = excluded.artwork,
            duration_ms = excluded.duration_ms, video_id = COALESCE(excluded.video_id, songs.video_id),
-           is_file = excluded.is_file
+           is_file = excluded.is_file, album_key = excluded.album_key
          WHERE songs.is_file = 0 OR excluded.is_file = 1",
     )?
     .execute(params![
-        s.key, s.id, s.title, s.artist, s.artist_key, s.album, s.artwork, s.duration_ms, s.video_id, s.is_file
+        s.key, s.id, s.title, s.artist, s.artist_key, s.album, s.artwork, s.duration_ms, s.video_id, s.is_file,
+        s.album_key
     ])?;
     if !s.is_file && s.video_id.is_some() {
         conn.prepare_cached("UPDATE songs SET video_id = ?2 WHERE key = ?1 AND video_id IS NULL")?
@@ -281,11 +289,24 @@ fn save_song(conn: &Connection, s: &Song) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Adds columns that later versions introduced.
+fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    let has: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info('songs') WHERE name = 'album_key'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has {
+        conn.execute_batch("ALTER TABLE songs ADD COLUMN album_key TEXT")?;
+    }
+    Ok(())
+}
+
 /// Replays the log into a fresh model.
 fn load(conn: &Connection) -> rusqlite::Result<Model> {
     let mut model = Model::new(Layers::ALL);
     let songs: HashMap<String, Song> = conn
-        .prepare("SELECT key, id, title, artist, artist_key, album, artwork, duration_ms, video_id, is_file FROM songs")?
+        .prepare("SELECT key, id, title, artist, artist_key, album, artwork, duration_ms, video_id, is_file, album_key FROM songs")?
         .query_map([], song_from_row)?
         .map(|r| r.map(|s| (s.key.clone(), s)))
         .collect::<rusqlite::Result<_>>()?;
@@ -363,6 +384,7 @@ impl Taste {
         conn.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(db_err)?;
         conn.execute_batch(SCHEMA).map_err(db_err)?;
+        migrate(&conn).map_err(db_err)?;
         let model = load(&conn).map_err(db_err)?;
         Ok(Self {
             inner: Mutex::new(Inner {
@@ -554,23 +576,6 @@ impl Taste {
         Ok(order.into_iter().map(|i| i as u32).collect())
     }
 
-    /// Smart shuffle: where suggestions go into a list of `list` songs, one
-    /// after every `every`. Each slot is (from the list?, index).
-    #[napi]
-    pub fn smart_order(&self, list: u32, suggestions: u32, every: u32) -> Vec<TasteSlot> {
-        queue::interleave(
-            list.min(10_000) as usize,
-            suggestions.min(10_000) as usize,
-            every as usize,
-        )
-        .into_iter()
-        .map(|(from_list, index)| TasteSlot {
-            from_list,
-            index: index as u32,
-        })
-        .collect()
-    }
-
     /// For each of Taste's queued songs (by key), whether it still belongs
     /// after the listener's latest skips and "Not for me".
     #[napi]
@@ -663,6 +668,28 @@ impl Taste {
     pub fn party_end(&self) -> Result<()> {
         self.inner()?.party = group::Party::default();
         Ok(())
+    }
+
+    /// What Taste knows about a song, by its key.
+    #[napi]
+    pub fn song(&self, key: String) -> Result<Option<TasteSong>> {
+        Ok(self.inner()?.model.song(&key).cloned().map(Into::into))
+    }
+
+    /// Everything marked "Not for me", artists first, with names to show.
+    #[napi]
+    pub fn blocked(&self) -> Result<Vec<TasteBlocked>> {
+        Ok(self
+            .inner()?
+            .model
+            .blocked()
+            .into_iter()
+            .map(|(artist, key, name)| TasteBlocked {
+                kind: if artist { "artist" } else { "song" }.to_owned(),
+                key,
+                name,
+            })
+            .collect())
     }
 
     #[napi]

@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { autoplaySeed, startAdded } from './queueRules.ts';
+import {
+  autoplaySeed,
+  dropFrom,
+  smartOrder,
+  startAdded,
+} from './queueRules.ts';
 
 test('a Play next song becomes the current song, right after the one before', () => {
   const next = startAdded(
@@ -68,4 +73,36 @@ test('a seed already asked is passed over', () => {
     null,
   );
   assert.equal(autoplaySeed(null, [], id, new Set()), null);
+});
+
+test('dropping songs closes up the order and AutoPlay’s section', () => {
+  const next = dropFrom(
+    {
+      queue: ['a', 'b', 'auto1', 'auto2', 'auto3'],
+      index: 1,
+      order: [0, 1, 4, 2, 3],
+      autoplayStart: 2,
+    },
+    new Set([2, 4]),
+  );
+  assert.deepEqual(next.queue, ['a', 'b', 'auto2']);
+  assert.equal(next.index, 1);
+  assert.deepEqual(next.order, [0, 1, 2]);
+  assert.equal(next.autoplayStart, 2);
+});
+
+test('dropping every AutoPlay song ends its section', () => {
+  const next = dropFrom(
+    { queue: ['a', 'auto1'], index: 0, order: [0, 1], autoplayStart: 1 },
+    new Set([1]),
+  );
+  assert.equal(next.autoplayStart, null);
+});
+
+test('smart shuffle puts one suggestion after every three songs', () => {
+  assert.deepEqual(
+    smartOrder([1, 2, 3, 4, 5, 6, 7], [10, 11, 12]),
+    [1, 2, 3, 10, 4, 5, 6, 11, 7],
+  );
+  assert.deepEqual(smartOrder([1, 2], [10]), [1, 2]);
 });

@@ -35,6 +35,7 @@ import { controlsLocked, faultMessage, inviteLink } from './partyRules';
 import { resyncParty } from './partySync';
 import { ReactionBar, ReactionLayer } from './Reactions';
 import { useParty } from './store';
+import { SuggestionLine } from '../player/SuggestionLine';
 
 const api = () => window.wavebit.party;
 const field =
@@ -548,7 +549,7 @@ function NextInParty() {
       {next.map(({ track }, i) => (
         <div
           key={`${track.id}-${i}`}
-          className="flex h-[52px] items-center gap-2.5"
+          className={`flex ${track.suggested ? 'min-h-[60px] py-1' : 'h-[52px]'} items-center gap-2.5`}
         >
           <SongArt track={track} src={track.artwork} size={40} />
           <span className="flex min-w-0 flex-1 flex-col">
@@ -556,6 +557,7 @@ function NextInParty() {
             <span className="truncate text-[0.8667rem] text-muted">
               {track.artist}
             </span>
+            <SuggestionLine track={track} />
           </span>
         </div>
       ))}

@@ -128,6 +128,10 @@ export const SettingsSchema = z
     equalizerBalance: z.number().min(-1).max(1),
     /** AutoPlay won't suggest a song already played or suggested this session. */
     dontRepeatSongs: z.boolean(),
+    /** Taste learns from what is finished and skipped (docs/taste.md). */
+    learnFromListening: z.boolean(),
+    /** The shuffle button's third state mixes suggestions into the list. */
+    smartShuffle: z.boolean(),
     /** Streamed songs are copied privately as they play, to carry on without a connection. */
     keepOffline: z.boolean(),
     spotifyCanvas: z.boolean(),
@@ -270,6 +274,8 @@ export const DEFAULT_SETTINGS: Settings = {
   equalizerBands: [0, 0, 0, 0, 0, 0, 0],
   equalizerBalance: 0,
   dontRepeatSongs: false,
+  learnFromListening: true,
+  smartShuffle: true,
   keepOffline: true,
   spotifyCanvas: false,
   youtubeCanvas: true,

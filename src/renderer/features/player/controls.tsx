@@ -5,6 +5,7 @@ import {
   Repeat,
   Repeat1,
   Shuffle,
+  Sparkle,
   SkipBack,
   SkipForward,
   Volume1,
@@ -91,18 +92,30 @@ export function PlayButton({
 /** Shuffle, previous, Play, next and repeat. `scale` grows them for the full-screen player. */
 export function Transport({ scale = 1 }: { scale?: number }) {
   const shuffle = usePlayer((s) => s.shuffle);
+  const smart = usePlayer((s) => s.smartShuffle);
   const repeat = usePlayer((s) => s.repeat);
   const small = 16 * scale;
   const mid = 18 * scale;
   return (
     <div className="flex items-center justify-between gap-3">
       <IconButton
-        label={shuffle ? 'Shuffle on' : 'Shuffle off'}
+        label={
+          smart ? 'Smart shuffle on' : shuffle ? 'Shuffle on' : 'Shuffle off'
+        }
         active={shuffle}
         onPress={player.toggleShuffle}
         size={32 * scale}
       >
-        <Shuffle size={small} />
+        <span className="relative inline-flex">
+          <Shuffle size={small} />
+          {smart && (
+            <Sparkle
+              size={small * 0.55}
+              aria-hidden
+              className="absolute -top-1 -left-1.5 fill-current"
+            />
+          )}
+        </span>
       </IconButton>
       <IconButton label="Previous" onPress={player.previous} size={36 * scale}>
         <SkipBack size={mid} />

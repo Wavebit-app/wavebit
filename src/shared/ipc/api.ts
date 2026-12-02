@@ -79,6 +79,19 @@ import type {
   PartyState,
 } from '../schemas/party';
 import type { DiscordPlayback, DiscordState } from '../schemas/discord';
+import type {
+  TasteBlocked,
+  TasteBlockRequest,
+  TasteHome,
+  TasteKeepRequest,
+  TasteNextRequest,
+  TastePick,
+  TastePlayed,
+  TastePlayedResult,
+  TasteShuffleRequest,
+  TasteStats,
+  TasteUnblockRequest,
+} from '../schemas/taste';
 import type { Events } from './channels';
 
 export interface AppInfo {
@@ -115,6 +128,7 @@ export interface EventPayloads {
   /** Someone in the party reacted; checked in the Rust module first. */
   [Events.partyReaction]: PartyReaction;
   [Events.discordStatus]: DiscordState;
+  [Events.tasteChanged]: null;
 }
 
 /** What the preload exposes as `window.wavebit`. */
@@ -336,6 +350,30 @@ export interface WavebitApi {
     retry(): Promise<void>;
     /** Private listening: hides the card until turned off or wavebit quits. */
     setPrivate(on: boolean): Promise<void>;
+  };
+  /** Taste: suggestions learned from what is played, kept on this computer (docs/taste.md). */
+  taste: {
+    /** How a listen ended. True `reseed`: drop AutoPlay's songs and start again. */
+    played(report: TastePlayed): Promise<TastePlayedResult>;
+    /** AutoPlay's next songs (fair for the room in a party); null when not learning. */
+    next(request: TasteNextRequest): Promise<TastePick[] | null>;
+    /** Home's Because you played and Made for you. */
+    home(): Promise<TasteHome>;
+    /** A mix's songs, for today. */
+    mix(id: number): Promise<TastePick[]>;
+    /** Never-played files, best for this listener first. */
+    discover(): Promise<LocalTrack[]>;
+    /** "Not for me": the song or its artist is never suggested again. */
+    block(request: TasteBlockRequest): Promise<TasteBlocked>;
+    unblock(request: TasteUnblockRequest): Promise<void>;
+    blocked(): Promise<TasteBlocked[]>;
+    stats(): Promise<TasteStats>;
+    /** Forgets everything Taste learned. */
+    clear(): Promise<void>;
+    /** A shuffled order: artists spread out, songs heard lately last. */
+    shuffle(request: TasteShuffleRequest): Promise<number[]>;
+    /** Which of AutoPlay's queued songs still belong after the latest skips. */
+    keep(request: TasteKeepRequest): Promise<boolean[]>;
   };
   /** Subscribes to a main-process event. Returns the unsubscribe function. */
   on<E extends keyof EventPayloads>(

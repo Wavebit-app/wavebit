@@ -21,6 +21,7 @@ import { fromHistory, player, usePlayer, type Playable } from './player';
 import { count } from '../../lib/format';
 import { controlsLocked } from '../party/partyRules';
 import { useParty } from '../party/store';
+import { SuggestionLine } from './SuggestionLine';
 import { VideoStrip } from './VideoSlot';
 
 const HISTORY_LIMIT = 25;
@@ -44,7 +45,7 @@ function Row({
 }) {
   return (
     <div
-      className="group relative -mx-2 flex h-[52px] items-center gap-2 rounded-md px-2 hover:bg-sunken focus-within:bg-sunken"
+      className={`group relative -mx-2 flex ${track.suggested ? 'min-h-[60px] py-1' : 'h-[52px]'} items-center gap-2 rounded-md px-2 hover:bg-sunken focus-within:bg-sunken`}
       draggable={!!drag}
       onDragStart={(e) =>
         drag &&
@@ -128,6 +129,7 @@ function Row({
             {track.stream && <YouTubeMusicMark size={12} />}
             <span className="truncate">{track.artist}</span>
           </span>
+          <SuggestionLine track={track} />
         </span>
       </button>
       {onRemove && (

@@ -90,6 +90,8 @@ export function App() {
         balance: settings.equalizerBalance,
         dontRepeat: settings.dontRepeatSongs,
         musicOnly: settings.preferMusicOnly,
+        learning: settings.learnFromListening,
+        smartShuffle: settings.smartShuffle,
       }
     : null;
   const playbackKey = JSON.stringify(playback);

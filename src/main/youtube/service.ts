@@ -427,13 +427,12 @@ export async function canvas(
 }
 
 /**
- * AutoPlay's next songs, after BitChord's extendStation: YouTube Music's
- * radio for the seed (`next` on RDAMVM<id>), at most 10, one per recording,
- * no more than 2 from any artist (4 from the seed's own), the catalogue
- * song preferred over its video. Cached 6 hours per seed.
+ * YouTube Music's radio for a song (`next` on RDAMVM<id>), all of it (about
+ * 50), in YouTube's order, the seed itself left out. Taste ranks this pool;
+ * `radio` caps it. Cached 6 hours per seed.
  */
-export async function radio(videoId: string): Promise<RadioSong[]> {
-  const k = await key(`radio:${videoId}`);
+export async function radioPool(videoId: string): Promise<RadioSong[]> {
+  const k = await key(`radiopool:${videoId}`);
   const hit = cached<RadioSong[]>(k);
   if (hit) return hit;
   const all = parseRadio(
@@ -444,6 +443,18 @@ export async function radio(videoId: string): Promise<RadioSong[]> {
       enablePersistentPlaylistPanel: true,
     }),
   );
+  store(k, all, RADIO_TTL_S);
+  return all;
+}
+
+/**
+ * AutoPlay's next songs when Taste isn't learning, after BitChord's
+ * extendStation: the radio pool, at most 10, one per recording, no more than
+ * 2 from any artist (4 from the seed's own), the catalogue song preferred
+ * over its video.
+ */
+export async function radio(videoId: string): Promise<RadioSong[]> {
+  const all = await radioPool(videoId);
   const seed = all.find((s) => s.videoId === videoId);
   const seedArtist = seed?.artists.split(/,| & /)[0]?.trim().toLowerCase();
   const songsFirst = all.some((s) => !s.isVideo)
@@ -464,7 +475,6 @@ export async function radio(videoId: string): Promise<RadioSong[]> {
     perArtist.set(artist, (perArtist.get(artist) ?? 0) + 1);
     out.push(song);
   }
-  store(k, out, RADIO_TTL_S);
   return out;
 }
 

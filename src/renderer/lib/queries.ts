@@ -53,6 +53,10 @@ export const keys = {
   ytHome: ['youtube', 'home'] as const,
   ytExplore: ['youtube', 'explore'] as const,
   ytCategory: (params: string) => ['youtube', 'category', params] as const,
+  taste: ['taste'] as const,
+  tasteHome: ['taste', 'home'] as const,
+  tasteBlocked: ['taste', 'blocked'] as const,
+  tasteStats: ['taste', 'stats'] as const,
 };
 
 // --- Scan progress pushed from the main process ------------------------------
@@ -90,6 +94,9 @@ export function useMainEvents(client: QueryClient): void {
       }),
       api().on(Events.listeningChanged, () => {
         void client.invalidateQueries({ queryKey: keys.listening });
+      }),
+      api().on(Events.tasteChanged, () => {
+        void client.invalidateQueries({ queryKey: keys.taste });
       }),
       api().on(Events.updateStatus, (status) => {
         client.setQueryData(keys.updateStatus, status);
@@ -193,6 +200,28 @@ export const useHome = () =>
     queryKey: keys.home,
     queryFn: () => api().library.home(),
     staleTime: 0,
+  });
+
+/** Home's Because you played and Made for you (Taste). */
+export const useTasteHome = (enabled: boolean) =>
+  useQuery({
+    queryKey: keys.tasteHome,
+    queryFn: () => api().taste.home(),
+    enabled,
+    // Built on a radio request; kept until Taste learns something.
+    staleTime: 10 * 60 * 1000,
+  });
+
+export const useTasteBlocked = () =>
+  useQuery({
+    queryKey: keys.tasteBlocked,
+    queryFn: () => api().taste.blocked(),
+  });
+
+export const useTasteStats = () =>
+  useQuery({
+    queryKey: keys.tasteStats,
+    queryFn: () => api().taste.stats(),
   });
 
 export const useListening = () =>

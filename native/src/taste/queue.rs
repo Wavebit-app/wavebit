@@ -10,7 +10,7 @@
 //!   next (played next, heard together, same radio, related artists), never
 //!   the same artist twice in a row, the strongest songs early. Exact for
 //!   up to 12 songs (dynamic programming over subsets), greedy beyond.
-//! - **Smart shuffle**: one suggestion after every few songs of a list.
+//! - **Smart shuffle** is the player's (`queueRules.smartOrder`).
 
 #[cfg(test)]
 use std::collections::HashMap;
@@ -218,7 +218,9 @@ pub fn flow_order(
 }
 
 /// Spotify's Smart Shuffle: the list as it is, with one suggestion after
-/// every `every` songs. Returns (from the list?, index) pairs.
+/// every `every` songs. Returns (from the list?, index) pairs. The player
+/// does this itself (`queueRules.smartOrder`); kept here as the reference.
+#[cfg(test)]
 pub fn interleave(list: usize, suggestions: usize, every: usize) -> Vec<(bool, usize)> {
     let every = every.max(1);
     let mut out = Vec::with_capacity(list + suggestions);

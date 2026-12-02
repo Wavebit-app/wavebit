@@ -1,4 +1,4 @@
-/** How the queue changes when a Play next song starts, and which song AutoPlay grows from. Pure, so it can be tested. */
+/** How the queue changes: a Play next song starting, songs taken out, smart shuffle, and what AutoPlay grows from. Pure, so it can be tested. */
 
 export interface QueuePlace<T> {
   queue: T[];
@@ -48,4 +48,46 @@ export function autoplaySeed<T>(
   for (const seed of [kept, tail])
     if (seed && !asked.has(key(seed))) return seed;
   return null;
+}
+
+/**
+ * The queue without some of its songs (indices into `queue`, none of them the
+ * one playing): play order and AutoPlay's section close up around the gaps.
+ */
+export function dropFrom<T>(
+  place: QueuePlace<T>,
+  drop: ReadonlySet<number>,
+): QueuePlace<T> {
+  const before = (i: number) => [...drop].filter((d) => d < i).length;
+  const queue = place.queue.filter((_, i) => !drop.has(i));
+  const order = place.order
+    .filter((i) => !drop.has(i))
+    .map((i) => i - before(i));
+  const start = place.autoplayStart;
+  const moved = start === null ? null : start - before(start);
+  return {
+    queue,
+    index: place.index - before(place.index),
+    order,
+    autoplayStart: moved === null || moved >= queue.length ? null : moved,
+  };
+}
+
+/**
+ * Smart shuffle's play order: the list's songs still to come, with one
+ * suggestion after every `every` of them (Spotify's Smart Shuffle).
+ */
+export function smartOrder(
+  rest: readonly number[],
+  suggestions: readonly number[],
+  every = 3,
+): number[] {
+  const out: number[] = [];
+  let s = 0;
+  rest.forEach((i, n) => {
+    out.push(i);
+    if ((n + 1) % every === 0 && s < suggestions.length)
+      out.push(suggestions[s++]!);
+  });
+  return out;
 }

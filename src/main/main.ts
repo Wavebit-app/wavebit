@@ -12,6 +12,7 @@ import { registerOfflineIpc } from './ipc/offline';
 import { registerPartyIpc } from './ipc/party';
 import { registerSettingsIpc } from './ipc/settings';
 import { registerSpotifyIpc } from './ipc/spotify';
+import { registerTasteIpc } from './ipc/taste';
 import { registerUpdatesIpc } from './ipc/updates';
 import { registerYouTubeIpc } from './ipc/youtube';
 import { lib, startLibrary } from './library/library';
@@ -117,6 +118,7 @@ void app.whenReady().then(() => {
   registerLyricsIpc();
   registerSpotifyIpc();
   registerYouTubeIpc();
+  registerTasteIpc();
   registerDownloadsIpc();
   registerOfflineIpc();
   registerUpdatesIpc();

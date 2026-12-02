@@ -123,6 +123,12 @@ export async function keepOffline(videoId: string): Promise<void> {
   void save(videoId);
 }
 
+/** Every song with a private copy, by video id. */
+export async function offlineVideoIds(): Promise<string[]> {
+  await load();
+  return [...index.keys()];
+}
+
 /** The songs of `videoIds` that can play without a connection. */
 export async function offlineHas(videoIds: string[]): Promise<string[]> {
   await load();

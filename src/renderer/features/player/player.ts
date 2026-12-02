@@ -13,13 +13,20 @@ import type {
 import type { YtMatchQuery } from '../../../shared/schemas/youtube';
 import type { YtResolvedStream } from '../../../shared/schemas/youtube';
 import { forLyricsSearch, primaryArtist } from '../../../shared/lrc';
+import { playOutcome, type LeaveReason } from '../../../shared/playOutcome';
+import type {
+  TasteName,
+  TastePick,
+  TasteReason,
+  TasteSource,
+} from '../../../shared/schemas/taste';
 import { sameRecording, songTitleOfVideo } from '../../../shared/lyricsParse';
 import { checkNow, isDown, markDown, onBack } from '../../lib/connection';
 import { artUrl, trackUrl } from '../../lib/format';
 import { gainFor } from './gain';
 import { FLAT_BANDS, isSilent, soundTargets } from './audioEffects';
 import { newListen, REPORT_MS, tick } from './listenSampler';
-import { autoplaySeed, startAdded } from './queueRules';
+import { autoplaySeed, dropFrom, smartOrder, startAdded } from './queueRules';
 import {
   notePoint,
   parsePoints,
@@ -54,6 +61,15 @@ export interface Playable {
     /** A music video, rather than a catalogue song. */
     isVideo?: boolean;
   } | null;
+  /** Put there by Taste (AutoPlay, smart shuffle, a mix): why, and for whom. */
+  suggested?: {
+    reason: TasteReason;
+    about: string | null;
+    /** In a party: the member it is mostly for. */
+    forMember: string | null;
+    /** Mixed into the list by smart shuffle, and taken out with it. */
+    smart?: boolean;
+  } | null;
   /** A library file's facts, for Show details. */
   local?: {
     trackNo?: number;
@@ -80,6 +96,8 @@ export interface PlayerState {
   duration: number;
   volume: number;
   shuffle: boolean;
+  /** Smart shuffle: suggestions mixed into the shuffled list. */
+  smartShuffle: boolean;
   repeat: Repeat;
   error: boolean;
   /** Asked to play, with no sound yet: starting, or waiting for more of the song. */
@@ -160,6 +178,7 @@ let state: PlayerState = {
   duration: 0,
   volume: 0.8,
   shuffle: false,
+  smartShuffle: false,
   repeat: 'off',
   error: false,
   loading: false,
@@ -190,6 +209,10 @@ export interface PlaybackOptions {
   balance: number;
   dontRepeat: boolean;
   musicOnly: boolean;
+  /** Taste is learning (Settings › Playback › Learn from what I play). */
+  learning: boolean;
+  /** The shuffle button may go on to smart shuffle. */
+  smartShuffle: boolean;
 }
 
 let options: PlaybackOptions = {
@@ -204,6 +227,8 @@ let options: PlaybackOptions = {
   balance: 0,
   dontRepeat: false,
   musicOnly: false,
+  learning: true,
+  smartShuffle: true,
 };
 
 function set(patch: Partial<PlayerState>): void {
@@ -435,6 +460,59 @@ function shuffled(length: number, first: number): number[] {
   return [first, ...rest];
 }
 
+let shuffleToken = 0;
+
+/**
+ * Taste's shuffle for the list: each artist spread out, songs heard in the
+ * last day or two towards the end. The song playing stays first; the plain
+ * shuffle stands until the answer comes, and if it never does.
+ */
+async function betterShuffle(): Promise<void> {
+  const token = ++shuffleToken;
+  const queue = state.queue;
+  if (queue.length < 3) return;
+  const ranked = await window.wavebit.taste
+    .shuffle({
+      songs: queue.map(nameOf),
+      seed: Math.floor(Math.random() * 2 ** 31),
+    })
+    .catch(() => null);
+  if (
+    !ranked ||
+    token !== shuffleToken ||
+    state.queue !== queue ||
+    !state.shuffle
+  )
+    return;
+  const first = Math.max(0, state.index);
+  order = [first, ...ranked.filter((i) => i !== first && i < queue.length)];
+}
+
+/** Smart shuffle: a suggestion after every three songs still to come. */
+async function addSmart(): Promise<void> {
+  const current = player.current();
+  if (!current || !state.smartShuffle) return;
+  const rest = order.slice(order.indexOf(state.index) + 1);
+  const wanted = Math.min(10, Math.floor(rest.length / 3));
+  if (wanted === 0) return;
+  const picks = await fromTaste(current, wanted);
+  if (!picks?.length || !state.smartShuffle || player.current() !== current)
+    return;
+  const smart = picks.map((t) => ({
+    ...t,
+    suggested: t.suggested && { ...t.suggested, smart: true },
+  }));
+  const start = state.queue.length;
+  const added = smart.map((_, i) => start + i);
+  const at = order.indexOf(state.index) + 1;
+  order = [...order.slice(0, at), ...smartOrder(order.slice(at), added)];
+  // Any not placed (a short list) go at the end.
+  for (const i of added) if (!order.includes(i)) order.push(i);
+  for (const t of smart) heardThisSession.add(keyOf(t));
+  set({ queue: [...state.queue, ...smart] });
+  persist();
+}
+
 function persist(): void {
   // The party's queue isn't yours to come back to.
   if (!remember || doors?.inParty()) return;
@@ -527,12 +605,144 @@ function remaining(): number {
     : state.queue.length - 1 - state.index;
 }
 
+/** A suggestion as a song to play, carrying why it is there. */
+export function fromPick(pick: TastePick, smart = false): Playable {
+  return {
+    ...fromHistory({ ...pick.song, playedAt: 0 }),
+    suggested: {
+      reason: pick.reason,
+      about: pick.about,
+      forMember: pick.forMember,
+      smart,
+    },
+  };
+}
+
+const nameOf = (track: Playable): TasteName => ({
+  title: track.title.slice(0, 500),
+  artist: track.artist.slice(0, 500),
+});
+
+const keyOf = (track: Playable) => track.stream?.videoId ?? track.id;
+
+/** Not already queued, nor heard this session when Don't repeat songs is on. */
+function fresh(tracks: Playable[]): Playable[] {
+  const known = new Set(state.queue.map(keyOf));
+  return tracks.filter(
+    (t) =>
+      !known.has(keyOf(t)) &&
+      !(options.dontRepeat && heardThisSession.has(keyOf(t))),
+  );
+}
+
 /**
- * When fewer than three songs are left (repeat off, AutoPlay on), asks
- * YouTube Music for a song's radio and appends it, as BitChord's store does:
- * the last song the listener kept, so AutoPlay follows what they enjoyed
- * rather than drifting from a suggestion nobody heard yet; else the last
- * song queued. A Spotify song or a file is found on YouTube Music first.
+ * Taste's next songs after `seed`: ranked from YouTube Music's radio, the
+ * library and what the listener keeps; in a party, picked for everyone.
+ * Null when Taste isn't learning, for plain radio.
+ */
+async function fromTaste(
+  seed: Playable,
+  limit: number,
+): Promise<Playable[] | null> {
+  if (!options.learning) return null;
+  const picks = await window.wavebit.taste
+    .next({
+      seed: playedSong(seed),
+      exclude: [...state.queue, ...state.upNext].slice(-1_000).map(nameOf),
+      offline: isDown(),
+      limit,
+    })
+    .catch(() => null);
+  return picks && fresh(picks.map((p) => fromPick(p)));
+}
+
+/** YouTube Music's radio for `seed`, as AutoPlay played it before Taste. */
+async function fromRadio(seed: Playable): Promise<Playable[]> {
+  let videoId = seed.stream?.videoId ?? null;
+  if (!videoId)
+    videoId =
+      (
+        await window.wavebit.youtube.match({
+          title: seed.title,
+          artists: seed.artist ? [seed.artist] : [],
+          durationMs: Math.round(seed.durationMs),
+        })
+      )?.videoId ?? null;
+  if (!videoId) return [];
+  const songs = await window.wavebit.youtube.radio(videoId);
+  return fresh(
+    songs.map((s) => ({
+      id: `youtube:${s.videoId}`,
+      title: s.title,
+      artist: s.artists,
+      album: '',
+      albumKey: null,
+      artwork: s.imageUrl,
+      durationMs: s.durationMs,
+      stream: { videoId: s.videoId, isVideo: s.isVideo },
+    })),
+  );
+}
+
+/** Takes songs still to come out of the queue (indices into it). */
+function dropUpcoming(drop: Set<number>): void {
+  for (const i of drop) if (i <= state.index) drop.delete(i);
+  if (drop.size === 0) return;
+  const place = dropFrom(
+    {
+      queue: state.queue,
+      index: state.index,
+      order,
+      autoplayStart: state.autoplayStart,
+    },
+    drop,
+  );
+  order = place.order;
+  set({
+    queue: place.queue,
+    index: place.index,
+    autoplayStart: place.autoplayStart,
+  });
+  persist();
+}
+
+/** Upcoming songs Taste put there (not your own), as queue indices. */
+function upcomingSuggested(only?: (t: Playable) => boolean): number[] {
+  return player
+    .upcoming()
+    .filter(({ track }) => !!track.suggested && (!only || only(track)))
+    .map(({ index }) => index);
+}
+
+/**
+ * Two of Taste's songs skipped in a row: the rest it queued go, and AutoPlay
+ * starts again from the last song kept.
+ */
+function reseedAutoplay(): void {
+  dropUpcoming(new Set(upcomingSuggested((t) => !t.suggested?.smart)));
+  if (lastKept) askedSeeds.delete(seedKeyOf(lastKept));
+  void extendQueue();
+}
+
+/** After a quick skip of a suggestion, that artist's other suggestions go. */
+async function repairQueue(): Promise<void> {
+  const indices = upcomingSuggested();
+  if (indices.length === 0) return;
+  const tracks = indices.map((i) => state.queue[i]!);
+  const keep = await window.wavebit.taste
+    .keep({ songs: tracks.map(nameOf) })
+    .catch(() => null);
+  if (!keep) return;
+  // The queue may have moved while Taste was asked: match by song, not index.
+  const gone = new Set(tracks.filter((_, n) => !keep[n]).map(keyOf));
+  dropUpcoming(new Set(upcomingSuggested((t) => gone.has(keyOf(t)))));
+}
+
+/**
+ * When fewer than three songs are left (repeat off, AutoPlay on), adds what
+ * comes next, grown from the last song the listener kept (else the last song
+ * queued): Taste's picks when it is learning, else YouTube Music's radio as
+ * BitChord's store does. A Spotify song or a file is found on YouTube Music first.
  */
 async function extendQueue(): Promise<void> {
   if (!state.autoplay || state.repeat !== 'off' || extending) return;
@@ -545,37 +755,12 @@ async function extendQueue(): Promise<void> {
   askedSeeds.add(seedKey);
   extending = true;
   try {
-    let seed = last.stream?.videoId ?? null;
-    if (!seed)
-      seed =
-        (
-          await window.wavebit.youtube.match({
-            title: last.title,
-            artists: last.artist ? [last.artist] : [],
-            durationMs: Math.round(last.durationMs),
-          })
-        )?.videoId ?? null;
-    if (!seed) return;
-    const songs = await window.wavebit.youtube.radio(seed);
-    const known = new Set(state.queue.map((t) => t.stream?.videoId ?? t.id));
-    const added: Playable[] = songs
-      .filter(
-        (s) =>
-          !known.has(s.videoId) &&
-          !(options.dontRepeat && heardThisSession.has(s.videoId)),
-      )
-      .map((s) => ({
-        id: `youtube:${s.videoId}`,
-        title: s.title,
-        artist: s.artists,
-        album: '',
-        albumKey: null,
-        artwork: s.imageUrl,
-        durationMs: s.durationMs,
-        stream: { videoId: s.videoId, isVideo: s.isVideo },
-      }));
+    const suggested = await fromTaste(last, 10);
+    const added =
+      suggested && suggested.length > 0 ? suggested : await fromRadio(last);
     if (added.length === 0) return;
-    for (const song of added) heardThisSession.add(song.stream!.videoId!);
+    for (const song of added)
+      heardThisSession.add(song.stream?.videoId ?? song.id);
     const start = state.queue.length;
     const fresh = added.map((_, i) => start + i);
     // Shuffle mixes AutoPlay only within its own section.
@@ -624,6 +809,9 @@ function startAddedSong(track: Playable): void {
 }
 
 function becomeCurrent(track: Playable, index: number | null): void {
+  // The song before it crossfaded out: it was heard to its end.
+  leaving = 'ended';
+  closeListen();
   if (index === null) {
     set({ upNext: state.upNext.slice(1) });
     startAddedSong(track);
@@ -820,7 +1008,7 @@ function asked(seconds: number): void {
 }
 
 function skipSoon(token: number): void {
-  setTimeout(() => token === streamToken && advance(), 1500);
+  setTimeout(() => token === streamToken && advance('failed'), 1500);
 }
 
 /**
@@ -1243,7 +1431,7 @@ function skipOffline(): void {
     goneOffline();
     return;
   }
-  advance();
+  advance('offline');
 }
 
 /** The stream has stopped making sound: carry on from the copy, or find out why. */
@@ -1296,6 +1484,14 @@ function keepSoon(token: number): void {
 
 let listening = newListen('', 0);
 let listenedSong: PlayedSong | null = null;
+/** The song being listened to, where it is and how long it is, for its outcome. */
+let listenedTrack: Playable | null = null;
+let listenPosMs = 0;
+let listenLengthMs = 0;
+/** Why the player is about to leave the song (shared/playOutcome.ts). */
+let leaving: LeaveReason = 'jump';
+/** The listen whose outcome was already told, so it is told once. */
+let toldFor: typeof listening | null = null;
 /** The song already put in Recently played during this listen. */
 let recentFor = '';
 
@@ -1333,11 +1529,16 @@ function countListening(): void {
     reportListening();
     listening = newListen(track.id, now);
     listenedSong = playedSong(track);
+    listenedTrack = track;
+    listenPosMs = 0;
+    listenLengthMs = track.durationMs;
     recentFor = '';
     return;
   }
   listenedSong = playedSong(track);
   const length = state.duration * 1000 || track.durationMs;
+  listenPosMs = state.position * 1000;
+  listenLengthMs = length;
   const counted = tick(listening, now, state.playing, length);
   // A song left unfinished is still the last one played: it joins Recently
   // played once it can be picked up again, and moves up when it counts.
@@ -1349,6 +1550,42 @@ function countListening(): void {
     void window.wavebit.library.played(listenedSong).catch(() => {});
   }
   if (listening.pendingMs >= REPORT_MS) reportListening();
+}
+
+function sourceOf(track: Playable): TasteSource {
+  if (doors?.inParty()) return 'party';
+  return track.suggested ? 'taste' : 'listener';
+}
+
+/**
+ * Tells Taste how the song being left ended: finished, played, skipped early
+ * or late, or failed. Called as the player leaves a song.
+ */
+function closeListen(): void {
+  const reason = leaving;
+  leaving = 'jump';
+  const track = listenedTrack;
+  const song = listenedSong;
+  if (!track || !song || toldFor === listening || listening.id !== track.id)
+    return;
+  toldFor = listening;
+  const outcome = playOutcome({
+    reason,
+    heardMs: listening.heard,
+    positionMs: listenPosMs,
+    lengthMs: listenLengthMs,
+    counted: listening.counted,
+  });
+  if (!outcome || !options.learning) return;
+  const source = sourceOf(track);
+  void window.wavebit.taste
+    .played({ song, outcome, source })
+    .then(({ reseed }) => {
+      if (reseed) reseedAutoplay();
+      else if (source === 'taste' && outcome === 'skipped_early')
+        void repairQueue();
+    })
+    .catch(() => {});
 }
 
 // Closing the window keeps the place to the second, not to the last save.
@@ -1447,6 +1684,7 @@ youtubeEmbed.on({
 });
 
 function load(track: Playable, autoplay: boolean, at = 0): void {
+  closeListen();
   if (autoplay) void extendQueue();
   if (isStream(track)) {
     void loadStream(track, autoplay, at);
@@ -1538,6 +1776,10 @@ function startList(
   // A new list keeps the songs you added by hand right after it (BitChord).
   set({ queue: list, index: start, source, autoplayStart: null });
   load(list[start]!, true, at);
+  if (state.shuffle)
+    void betterShuffle().then(() => {
+      if (state.smartShuffle) void addSmart();
+    });
 }
 
 export const player = {
@@ -1617,11 +1859,13 @@ export const player = {
         : (A().el.currentTime = 0);
     // Past ten seconds, Previous restarts the song (BitChord's BACK_RESTARTS_AFTER_SEC).
     if ((streaming ? state.position : A().el.currentTime) > 10) {
+      leaving = 'jump';
       restart();
       return;
     }
     const prev = step(-1);
     if (prev < 0) {
+      leaving = 'jump';
       restart();
       return;
     }
@@ -1659,9 +1903,28 @@ export const player = {
     if (embedStream) youtubeEmbed.setVolume(v);
     set({ volume: v });
   },
+  /**
+   * Off → Shuffle → Smart shuffle (while Taste learns, not in a party) → off.
+   * Shuffle spreads artists and puts songs heard lately last (Taste); smart
+   * shuffle adds one suggestion after every three songs.
+   */
   toggleShuffle(): void {
-    order = shuffled(state.queue.length, Math.max(0, state.index));
-    set({ shuffle: !state.shuffle });
+    if (!state.shuffle) {
+      order = shuffled(state.queue.length, Math.max(0, state.index));
+      set({ shuffle: true, smartShuffle: false });
+      void betterShuffle();
+    } else if (
+      !state.smartShuffle &&
+      options.learning &&
+      options.smartShuffle &&
+      !doors?.inParty()
+    ) {
+      set({ smartShuffle: true });
+      void addSmart();
+    } else {
+      dropUpcoming(new Set(upcomingSuggested((t) => !!t.suggested?.smart)));
+      set({ shuffle: false, smartShuffle: false });
+    }
   },
   cycleRepeat(): void {
     set({
@@ -1761,6 +2024,14 @@ export const player = {
   directVideoFailed(leaseId: string | null): void {
     void directVideoFailed(leaseId);
   },
+  /** Whether Taste is learning: "Not for me" and smart shuffle need it. */
+  learning(): boolean {
+    return options.learning;
+  },
+  /** Takes Taste's upcoming songs that match out of the queue ("Not for me"). */
+  dropSuggestions(match: (track: Playable) => boolean): void {
+    dropUpcoming(new Set(upcomingSuggested(match)));
+  },
   /** What plays after the current song, in play order. */
   upcoming(): { track: Playable; index: number }[] {
     const indices = state.shuffle
@@ -1794,6 +2065,8 @@ export const player = {
   },
 };
 
+const SKIPS = new Set(['next', 'previous', 'playAt', 'playAdded']);
+
 // Each of these is the listener's own doing, or the queue moving on by itself:
 // in a party, the party hears about it.
 for (const name of [
@@ -1815,6 +2088,8 @@ for (const name of [
   const act = player[name] as (...args: never[]) => void;
   (player[name] as unknown) = (...args: never[]) => {
     if (byListener && doors?.intercept(name, args)) return;
+    // The listener moving on from a song is a skip (it may yet count as played).
+    if (byListener && SKIPS.has(name)) leaving = 'skip';
     act(...args);
     doors?.intent();
   };
@@ -1823,7 +2098,8 @@ for (const name of [
 /** False while the queue moves on by itself, which no party rule refuses. */
 let byListener = true;
 /** The song ended, or couldn't play: on to the next one. */
-function advance(): void {
+function advance(reason: LeaveReason = 'ended'): void {
+  leaving = reason;
   byListener = false;
   try {
     player.next();

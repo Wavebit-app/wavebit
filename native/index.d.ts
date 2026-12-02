@@ -141,11 +141,6 @@ export declare class Taste {
    */
   shuffle(songs: Array<TasteShuffleSong>, now: number, seed: number): Array<number>
   /**
-   * Smart shuffle: where suggestions go into a list of `list` songs, one
-   * after every `every`. Each slot is (from the list?, index).
-   */
-  smartOrder(list: number, suggestions: number, every: number): Array<TasteSlot>
-  /**
    * For each of Taste's queued songs (by key), whether it still belongs
    * after the listener's latest skips and "Not for me".
    */
@@ -164,6 +159,10 @@ export declare class Taste {
   partySeed(present: Array<string>): string | null
   /** Forgets the party: called when leaving or when it ends. */
   partyEnd(): void
+  /** What Taste knows about a song, by its key. */
+  song(key: string): TasteSong | null
+  /** Everything marked "Not for me", artists first, with names to show. */
+  blocked(): Array<TasteBlocked>
   stats(): TasteStats
   /** Forgets everything Taste learned. */
   clear(): void
@@ -382,6 +381,13 @@ export interface SongTags {
   lyrics?: string
 }
 
+export interface TasteBlocked {
+  /** song or artist. */
+  kind: string
+  key: string
+  name: string
+}
+
 export interface TasteListen {
   song: TasteSong
   /** finished, played, skipped_late, skipped_early, replayed, failed or imported. */
@@ -459,11 +465,6 @@ export interface TasteShuffleSong {
   artistKey: string
 }
 
-export interface TasteSlot {
-  fromList: boolean
-  index: number
-}
-
 /** A song as the main process describes it. */
 export interface TasteSong {
   key: string
@@ -472,6 +473,7 @@ export interface TasteSong {
   artist: string
   artistKey: string
   album: string
+  albumKey?: string
   artwork?: string
   durationMs: number
   videoId?: string
