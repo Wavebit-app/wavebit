@@ -48,10 +48,14 @@ jobs:
 
   publish:
     needs: [version, ci]
+    # Runs even when the Mac build never got a machine; release-gate.mjs then
+    # decides what may ship and fails unless tests, Windows and Linux passed.
+    if: ${{ !cancelled() && needs.version.result == 'success' && needs.version.outputs.published != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -62,6 +66,11 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '26'
+      - name: Which platforms can ship
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release-gate.mjs
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: release-*
@@ -71,4 +80,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.version.outputs.tag }}
+          RELEASE_PLATFORMS: ${{ steps.gate.outputs.platforms }}
         run: node scripts/release-publish.mjs

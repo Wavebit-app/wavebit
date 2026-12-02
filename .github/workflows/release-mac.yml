@@ -1,0 +1,79 @@
+name: Release macOS
+
+# A release goes out for Windows and Linux when GitHub has no macOS machine
+# free (release-gate.mjs). This adds the Mac build to that release once one
+# is: after every Release run, every 30 minutes, or by hand.
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-mac
+  cancel-in-progress: false
+
+jobs:
+  find:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
+      sha: ${{ steps.plan.outputs.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '26'
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release-mac-plan.mjs
+
+  ci:
+    needs: find
+    if: needs.find.outputs.tag != ''
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+    with:
+      version: ${{ needs.find.outputs.version }}
+      release-build: true
+      platforms: '["darwin-arm64"]'
+      ref: ${{ needs.find.outputs.sha }}
+      checks: false
+    secrets: inherit
+
+  publish:
+    needs: [find, ci]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '26'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-darwin-arm64
+          path: release-assets
+      - name: Add the Mac files to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.find.outputs.tag }}
+          RELEASE_SHA: ${{ needs.find.outputs.sha }}
+        run: node scripts/release-add.mjs
