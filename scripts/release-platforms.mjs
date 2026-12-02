@@ -6,8 +6,12 @@ export const REQUIRED = ['win32-x64', 'linux-x64'];
 /** Built by its own workflow when GitHub has no Mac for the release (release-mac.yml). */
 export const LATER = 'darwin-arm64';
 
-const jobPattern = (name) =>
-  new RegExp(`(?:^|/ )${name.replace(/[()]/g, '\\$&')}$`);
+/**
+ * A job called `name`, or `name` inside a called workflow ("ci / name").
+ * A plain comparison: job names never become a regular expression.
+ */
+const named = (job, name) =>
+  job.name === name || job.name.endsWith(` / ${name}`);
 
 /**
  * A job GitHub never gave a machine: cancelled before any step ran ("The job
@@ -25,7 +29,7 @@ export const neverStarted = (job) =>
  */
 export function shippable(jobs) {
   const one = (name) => {
-    const found = jobs.filter((job) => jobPattern(name).test(job.name));
+    const found = jobs.filter((job) => named(job, name));
     if (found.length !== 1)
       throw new Error(`Expected one "${name}" job, found ${found.length}`);
     return found[0];

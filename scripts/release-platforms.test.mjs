@@ -105,3 +105,18 @@ test('only files the release lacks are uploaded', () => {
     ['latest-mac.yml'],
   );
 });
+
+test('job names are matched as text, not as patterns', () => {
+  const mac = job('Package (darwin-arm64)', 'success');
+  // A look-alike name must not stand in for the real job.
+  const lookalike = run(mac).map((j) =>
+    /linux/.test(j.name) ? { ...j, name: 'ci / Package (linux.x64)' } : j,
+  );
+  assert.throws(() => shippable(lookalike), /found 0/);
+  // Called directly, without the "ci / " prefix, it still counts.
+  const plain = run(mac).map((j) => ({
+    ...j,
+    name: j.name.replace(/^ci \/ /, ''),
+  }));
+  assert.equal(shippable(plain).length, 3);
+});
