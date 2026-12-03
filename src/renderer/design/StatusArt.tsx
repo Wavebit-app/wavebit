@@ -13,6 +13,7 @@ export function StatusArt({
   size,
   className = '',
   rounded = 'rounded-[4px]',
+  seed,
   onContextMenu,
 }: {
   status: ArtStatus;
@@ -21,6 +22,8 @@ export function StatusArt({
   size?: number;
   className?: string;
   rounded?: string;
+  /** A title, to tint the cover when there is none. */
+  seed?: string;
   onContextMenu?: MouseEventHandler<HTMLElement>;
 }) {
   const busy = status === 'queued' || status === 'running';
@@ -33,6 +36,7 @@ export function StatusArt({
       <Artwork
         src={src}
         size={size}
+        seed={seed}
         rounded={busy ? 'rounded-full' : rounded}
         className={`song-art size-full ${busy ? 'song-art-busy' : ''}`}
       />

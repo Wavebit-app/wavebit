@@ -2,11 +2,11 @@
 //! listen; `next` answers "what should play" for AutoPlay, Discover, Because
 //! you played and the mixes. Nothing here touches disk or the network.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::bandit;
 use super::graph::{Graph, Markov, communities};
-use super::learner::{FEATURES, Features, Learner, f};
+use super::learner::{FEATURES, Features, Learner, PRIOR, f};
 use super::memory::{Profile, forgotten, freshness};
 use super::queue;
 use super::rerank::{self, Candidate};
@@ -52,7 +52,6 @@ pub enum Mode {
     /// Unplayed files, ranked.
     Discover,
     Because,
-    Mix(u32),
 }
 
 pub struct Request {
@@ -115,9 +114,15 @@ pub struct Pick {
 }
 
 pub struct MixSeed {
+    /// Lasting while its anchor artist leads it (`mix_id`).
     pub id: u32,
+    /// "<anchor artist> Mix".
+    pub name: String,
     pub artists: Vec<String>,
+    /// Songs its radio grows from today.
     pub seeds: Vec<Song>,
+    /// Songs whose covers make its mosaic.
+    pub covers: Vec<Song>,
 }
 
 /// Which layers run. Everything on in the app; the simulated listener turns
@@ -194,7 +199,44 @@ const WALK_CANDIDATES: usize = 200;
 const REDISCOVER_CANDIDATES: usize = 20;
 const MIX_MIN_ARTISTS: usize = 3;
 const MAX_MIXES: usize = 6;
-const MIX_NOVELTY: f64 = 0.25;
+/// A mix's recipe: 40 songs, 60 % favourites, 25 % new, 15 % rediscover.
+const MIX_SIZE: usize = 40;
+const MIX_NEW: f64 = 0.25;
+const MIX_REDISCOVER: f64 = 0.15;
+/// Songs per artist in a mix.
+const MIX_PER_ARTIST: usize = 3;
+/// Songs a mix's radio grows from, rotated daily from its top eight.
+const MIX_RADIO_SEEDS: usize = 3;
+
+// Hardening (docs/taste.md › Signals Taste doesn't trust).
+/// More skips than this within a minute is browsing, not disliking.
+const BURST_SKIPS: usize = 4;
+const BURST_WINDOW_S: i64 = 60;
+const BURST_WEIGHT: f64 = 0.2;
+/// Each further play of a song on one day counts this much of the one before.
+const REPEAT_DECAY: f64 = 0.5;
+/// Past this many plays of one artist today, their suggestions weigh less.
+const ARTIST_DAILY: u32 = 6;
+const ARTIST_DAILY_PENALTY: f64 = 0.3;
+/// Links one sitting may add to the graphs.
+const SESSION_LINKS: u32 = 50;
+/// Taste's ranking blends in by evidence: radio order below the first, fully trusted at the second.
+const TRUST_FROM: f64 = 20.0;
+const TRUST_FULL: f64 = 100.0;
+
+/// Names a file gets when it has no tags: never an artist to learn, link or name.
+pub fn placeholder_artist(key: &str) -> bool {
+    matches!(
+        key.trim(),
+        "" | "unknown" | "unknown artist" | "<unknown>" | "various artists" | "various" | "artist"
+    )
+}
+
+/// A mix's lasting id: its anchor artist's key, hashed.
+pub fn mix_id(anchor_key: &str) -> u32 {
+    let h = crate::library::short_hash(&format!("mix:{anchor_key}"));
+    u32::from_str_radix(&h[..8], 16).unwrap_or(0)
+}
 const PENDING_LIMIT: usize = 2_000;
 /// How much likeness to songs already picked costs. Light: the per-artist
 /// caps already spread a list, and more cost skips in the simulation.
@@ -226,6 +268,13 @@ pub struct Model {
     new_skipped: Decayed,
     communities: Option<HashMap<u32, u32>>,
     pub listens: u32,
+    /// Skips in the past minute: more than a few at once is browsing.
+    skip_times: VecDeque<i64>,
+    /// Plays today per song and per artist: (day, count).
+    song_day: HashMap<u32, (i64, u32)>,
+    artist_day: HashMap<u32, (i64, u32)>,
+    /// Links this sitting has added to the graphs.
+    session_links: u32,
 }
 
 fn sum_to(mut items: Vec<(Node, f64)>, total: f64) -> Vec<(Node, f64)> {
@@ -296,8 +345,38 @@ impl Model {
             return false;
         }
         self.listens += 1;
-        let (pos, neg) = reward(l.outcome, l.source, l.plays);
-        let early = l.outcome == Outcome::SkippedEarly && neg > 0.0;
+        let (mut pos, mut neg) = reward(l.outcome, l.source, l.plays);
+        let mut early = l.outcome == Outcome::SkippedEarly && neg > 0.0;
+        // Browsing: many skips in a minute say little about each song.
+        if l.outcome.skip() && l.source != Source::Imported {
+            self.skip_times.push_back(l.at);
+            while self
+                .skip_times
+                .front()
+                .is_some_and(|t| l.at - t > BURST_WINDOW_S)
+            {
+                self.skip_times.pop_front();
+            }
+            if self.skip_times.len() > BURST_SKIPS {
+                neg *= BURST_WEIGHT;
+                early = false;
+            }
+        }
+        // One song on repeat: each further play today counts half the one before.
+        if pos > 0.0 && l.source != Source::Imported {
+            let day = l.at.div_euclid(DAY);
+            let today = self.song_day.entry(id).or_insert((day, 0));
+            if today.0 != day {
+                *today = (day, 0);
+            }
+            pos *= REPEAT_DECAY.powi(today.1 as i32);
+            today.1 += 1;
+            let artist_today = self.artist_day.entry(artist).or_insert((day, 0));
+            if artist_today.0 != day {
+                *artist_today = (day, 0);
+            }
+            artist_today.1 += 1;
+        }
         let was_new = !self.song_profile.get(&id).is_some_and(Profile::heard);
         self.song_profile
             .entry(id)
@@ -330,12 +409,22 @@ impl Model {
         let seen = self
             .session
             .observe(id, l.outcome, l.source, pos.min(1.5), l.at, was_new);
+        if seen.new_session {
+            self.session_links = 0;
+        }
         if l.outcome.positive() {
             for (other, w, distance) in seen.together {
+                // One very long sitting can't link everything to everything.
+                if self.session_links >= SESSION_LINKS {
+                    break;
+                }
+                self.session_links += 1;
                 let w = pos.min(1.5) * w / distance as f64;
                 self.heard_together.add(id, other, w);
                 let other_artist = self.song_artist[&other];
-                self.artist_links.add(artist, other_artist, 0.5 * w);
+                if !self.placeholder(artist) && !self.placeholder(other_artist) {
+                    self.artist_links.add(artist, other_artist, 0.5 * w);
+                }
             }
             if let Some(prev) = seen.after {
                 self.played_next.add(prev, id);
@@ -354,7 +443,7 @@ impl Model {
         for (rank, id) in ids.iter().enumerate() {
             self.same_radio.add(s, *id, 1.0 - rank as f64 / n);
             let a = self.song_artist[id];
-            if !artists.contains(&a) {
+            if !artists.contains(&a) && !self.placeholder(a) {
                 artists.push(a);
             }
         }
@@ -379,6 +468,20 @@ impl Model {
             let id = self.songs.id(key);
             self.blocked_songs.insert(id);
         }
+    }
+
+    fn placeholder(&self, artist: u32) -> bool {
+        self.artists
+            .keys
+            .get(artist as usize)
+            .is_none_or(|k| placeholder_artist(k))
+    }
+
+    /// An artist's name to show, unless it is a placeholder.
+    fn shown_artist(&self, artist: u32) -> Option<String> {
+        (!self.placeholder(artist))
+            .then(|| self.artist_name.get(&artist).cloned())
+            .flatten()
     }
 
     fn taste_of(&self, song: u32, now: i64) -> f64 {
@@ -466,7 +569,7 @@ impl Model {
             let liked: HashSet<u32> = self
                 .artist_profile
                 .iter()
-                .filter(|(_, p)| p.n_pos > 0)
+                .filter(|(a, p)| p.n_pos > 0 && !self.placeholder(**a))
                 .map(|(a, _)| *a)
                 .collect();
             self.communities = Some(communities(&self.artist_links, &|a| liked.contains(&a), 1));
@@ -552,18 +655,14 @@ impl Model {
         now: i64,
     ) -> (Reason, Option<String>) {
         let meta = &self.meta[&song];
-        let artist_name = || self.artist_name.get(&self.song_artist[&song]).cloned();
+        let artist_name = || self.shown_artist(self.song_artist[&song]);
         let seed_title = || {
             ctx.seeds
                 .first()
                 .and_then(|s| self.meta.get(s))
                 .map(|m| m.title.clone())
         };
-        let seed_artist = || {
-            ctx.seed_artist
-                .and_then(|a| self.artist_name.get(&a))
-                .cloned()
-        };
+        let seed_artist = || ctx.seed_artist.and_then(|a| self.shown_artist(a));
         if mode == Mode::Discover && meta.is_file {
             return (Reason::Library, seed_artist());
         }
@@ -613,7 +712,6 @@ impl Model {
                     s
                 }
                 Mode::Discover => self.top_songs(10, now, None),
-                Mode::Mix(c) => self.top_songs(5, now, Some(c)),
             };
         }
         let seed_artist = seeds.first().and_then(|s| self.song_artist.get(s)).copied();
@@ -681,15 +779,10 @@ impl Model {
             .as_ref()
             .map(|a| a.iter().map(String::as_str).collect());
         let comm = self.communities().clone();
-        let mix = match req.mode {
-            Mode::Mix(c) => Some(c),
-            _ => None,
-        };
         pool.retain(|s| {
             let Some(meta) = self.meta.get(s) else {
                 return false;
             };
-            let artist = self.song_artist[s];
             !excluded.contains(s)
                 && !self.shut_out(*s, now)
                 && (!req.offline
@@ -698,7 +791,6 @@ impl Model {
                         a.contains(meta.key.as_str())
                             || meta.video_id.as_deref().is_some_and(|v| a.contains(v))
                     }))
-                && mix.is_none_or(|c| comm.get(&artist).is_none_or(|own| *own == c))
         });
 
         let radio_rank: HashMap<u32, f64> = {
@@ -721,13 +813,29 @@ impl Model {
         for s in &pool {
             let x = self.features(*s, now, req.hour, req.weekend, &ctx);
             let artist = self.song_artist[s];
-            let mut score = self.learner.score(&x);
-            if layers.bandit {
+            // Thin history: lean on the radio's own order until Taste has evidence.
+            let trust = if layers.taste {
+                ((f64::from(self.listens) - TRUST_FROM) / (TRUST_FULL - TRUST_FROM)).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let mut score =
+                trust * self.learner.score(&x) + (1.0 - trust) * PRIOR[f::RADIO] * x[f::RADIO];
+            if layers.bandit && trust > 0.0 {
                 let (kept, skipped) = self
                     .artist_profile
                     .get(&artist)
                     .map_or((0.0, 0.0), |p| (p.pos.short(now), p.neg.short(now)));
-                score += bandit::WEIGHT * bandit::draw(kept, skipped, &mut rng);
+                score += trust * bandit::WEIGHT * bandit::draw(kept, skipped, &mut rng);
+            }
+            // Filter bubble: an artist played a lot today steps back a little.
+            let today = self
+                .artist_day
+                .get(&artist)
+                .filter(|(d, _)| *d == now.div_euclid(DAY))
+                .map_or(0, |(_, n)| *n);
+            if today > ARTIST_DAILY {
+                score -= ARTIST_DAILY_PENALTY * f64::from(today - ARTIST_DAILY);
             }
             candidates.push(Candidate {
                 song: *s,
@@ -741,7 +849,6 @@ impl Model {
 
         let novelty = match req.mode {
             Mode::Discover => None,
-            Mode::Mix(_) => Some(MIX_NOVELTY),
             _ if layers.bandit => Some(bandit::novelty(
                 self.new_kept.short(now),
                 self.new_skipped.short(now),
@@ -940,33 +1047,62 @@ impl Model {
         }
     }
 
-    /// The song "Because you played" is about: the best-loved of the past week.
+    /// The song "Because you played" is about: the last one kept (finished or
+    /// played) in the past week, passing over `skip` (rows shown lately).
     pub fn because_seed(&self, now: i64, skip: &[String]) -> Option<Song> {
         let skip: HashSet<u32> = skip.iter().filter_map(|k| self.songs.get(k)).collect();
         self.song_profile
             .iter()
-            .filter(|(s, p)| {
-                p.last_heard.is_some_and(|t| now - t <= 7 * DAY)
+            .filter_map(|(s, p)| Some((*s, p, p.last_kept()?)))
+            .filter(|(s, p, kept)| {
+                now - kept <= 7 * DAY
                     && p.taste(now) > 0.0
                     && !skip.contains(s)
-                    && !self.shut_out(**s, now)
+                    && !self.shut_out(*s, now)
+            })
+            .max_by(|a, b| a.2.cmp(&b.2).then(b.0.cmp(&a.0)))
+            .and_then(|(s, _, _)| self.meta.get(&s).cloned())
+    }
+
+    /// "More like …": the artist played most this week, and a song of theirs
+    /// to grow from (not `avoid`, the Because row's own seed).
+    pub fn more_like(&self, now: i64, avoid: Option<&str>) -> Option<(String, Song)> {
+        let avoid = avoid.and_then(|k| self.songs.get(k));
+        let (artist, _) = self
+            .artist_profile
+            .iter()
+            .filter(|(a, p)| {
+                !self.placeholder(**a)
+                    && !self.blocked_artists.contains(a)
+                    && p.last_kept().is_some_and(|t| now - t <= 7 * DAY)
+                    && p.taste(now) > 0.0
             })
             .max_by(|a, b| {
                 a.1.pos
                     .short(now)
                     .total_cmp(&b.1.pos.short(now))
                     .then(b.0.cmp(a.0))
-            })
-            .and_then(|(s, _)| self.meta.get(s).cloned())
+            })?;
+        let name = self.shown_artist(*artist)?;
+        let mut songs: Vec<(u32, f64)> = self
+            .artist_songs
+            .get(artist)?
+            .iter()
+            .filter(|s| Some(**s) != avoid && !self.shut_out(**s, now))
+            .filter_map(|s| Some((*s, self.song_profile.get(s)?.pos.blend(now))))
+            .collect();
+        songs.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let seed = self.meta.get(&songs.first()?.0)?.clone();
+        Some((name, seed))
     }
 
-    /// One mix per taste community with enough liked artists, biggest first.
-    pub fn mixes(&mut self, now: i64) -> Vec<MixSeed> {
+    /// The listener's mix groups, biggest first: (community, artists by mass).
+    fn mix_groups(&mut self, now: i64) -> Vec<(u32, Vec<(u32, f64)>)> {
         let comm = self.communities().clone();
         let mut groups: HashMap<u32, Vec<(u32, f64)>> = HashMap::new();
         for (a, c) in &comm {
             let p = &self.artist_profile[a];
-            if p.taste(now) > 0.1 && !self.blocked_artists.contains(a) {
+            if p.taste(now) > 0.1 && !self.blocked_artists.contains(a) && !self.placeholder(*a) {
                 groups.entry(*c).or_default().push((*a, p.pos.blend(now)));
             }
         }
@@ -979,27 +1115,203 @@ impl Model {
         }
         let mass = |a: &[(u32, f64)]| a.iter().map(|x| x.1).sum::<f64>();
         groups.sort_by(|x, y| mass(&y.1).total_cmp(&mass(&x.1)).then(x.0.cmp(&y.0)));
+        groups.truncate(MAX_MIXES);
         groups
+    }
+
+    /// Liked songs by any of `artists`, most loved first.
+    fn liked_by(&self, artists: &HashSet<u32>, now: i64) -> Vec<(u32, f64)> {
+        let mut songs: Vec<(u32, f64)> = self
+            .song_profile
+            .iter()
+            .filter(|(s, p)| {
+                p.taste(now) > 0.0
+                    && self.song_artist.get(s).is_some_and(|a| artists.contains(a))
+                    && !self.shut_out(**s, now)
+                    && self.meta.contains_key(s)
+            })
+            .map(|(s, p)| (*s, p.pos.blend(now)))
+            .collect();
+        songs.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        songs
+    }
+
+    /// One mix per taste community with enough liked artists, biggest first.
+    /// Each is anchored on its most-loved artist, which names it and gives it
+    /// an id that lasts while that artist leads it. `day` rotates the songs
+    /// its radio grows from.
+    pub fn mixes(&mut self, now: i64, day: i64) -> Vec<MixSeed> {
+        self.mix_groups(now)
             .into_iter()
-            .take(MAX_MIXES)
-            .map(|(id, artists)| {
-                let names = artists
+            .map(|(_, artists)| {
+                let anchor = artists[0].0;
+                let id = mix_id(&self.artists.keys[anchor as usize]);
+                let names: Vec<String> = artists
                     .iter()
-                    .take(3)
-                    .filter_map(|(a, _)| self.artist_name.get(a).cloned())
+                    .filter_map(|(a, _)| self.shown_artist(*a))
+                    .take(6)
                     .collect();
-                let seeds = self
-                    .top_songs(5, now, Some(id))
+                let members: HashSet<u32> = artists.iter().map(|(a, _)| *a).collect();
+                let top: Vec<u32> = self
+                    .liked_by(&members, now)
                     .into_iter()
+                    .take(8)
+                    .map(|(s, _)| s)
+                    .collect();
+                let mut rotated = top.clone();
+                rotated.sort_unstable();
+                Rng::new((day as u64) ^ u64::from(id)).shuffle(&mut rotated);
+                let seeds = rotated
+                    .into_iter()
+                    .take(MIX_RADIO_SEEDS)
                     .filter_map(|s| self.meta.get(&s).cloned())
                     .collect();
+                // Covers for the mosaic: one per artist where it can.
+                let mut covers: Vec<Song> = vec![];
+                let mut seen_artists: HashSet<u32> = HashSet::new();
+                for s in &top {
+                    let a = self.song_artist[s];
+                    if seen_artists.insert(a)
+                        && let Some(m) = self.meta.get(s)
+                    {
+                        covers.push(m.clone());
+                    }
+                }
                 MixSeed {
                     id,
+                    name: format!("{} Mix", self.shown_artist(anchor).unwrap_or_default()),
                     artists: names,
                     seeds,
+                    covers,
                 }
             })
             .collect()
+    }
+
+    /// A mix's songs for today (`seed` fixes the draw): 60 % favourites from
+    /// its artists, 25 % new to the listener from `radio`, 15 % loved and not
+    /// heard lately; no more than 3 per artist; in groups of ten that flow.
+    pub fn mix_songs(&mut self, id: u32, radio: &[Song], now: i64, seed: u64) -> Vec<Pick> {
+        let groups = self.mix_groups(now);
+        let Some((_, artists)) = groups
+            .into_iter()
+            .find(|(_, a)| mix_id(&self.artists.keys[a[0].0 as usize]) == id)
+        else {
+            return vec![];
+        };
+        let anchor = artists[0].0;
+        let members: HashSet<u32> = artists.iter().map(|(a, _)| *a).collect();
+        let radio: Vec<u32> = radio.iter().map(|s| self.register(s)).collect();
+        let mut rng = Rng::new(seed);
+
+        let want_new = (MIX_SIZE as f64 * MIX_NEW).round() as usize;
+        let want_old = (MIX_SIZE as f64 * MIX_REDISCOVER).round() as usize;
+        let mut per_artist: HashMap<u32, usize> = HashMap::new();
+        let mut chosen: Vec<(u32, Reason)> = vec![];
+        let take = |s: u32,
+                    reason: Reason,
+                    chosen: &mut Vec<(u32, Reason)>,
+                    per: &mut HashMap<u32, usize>|
+         -> bool {
+            let a = self.song_artist[&s];
+            if chosen.iter().any(|(c, _)| *c == s)
+                || per.get(&a).copied().unwrap_or(0) >= MIX_PER_ARTIST
+            {
+                return false;
+            }
+            *per.entry(a).or_default() += 1;
+            chosen.push((s, reason));
+            true
+        };
+
+        // Rediscover: loved, not heard for a month.
+        let mut old: Vec<u32> = self
+            .song_profile
+            .iter()
+            .filter(|(s, p)| {
+                forgotten(p, now)
+                    && self.song_artist.get(s).is_some_and(|a| members.contains(a))
+                    && !self.shut_out(**s, now)
+            })
+            .map(|(s, _)| *s)
+            .collect();
+        old.sort_unstable();
+        rng.shuffle(&mut old);
+        let mut n = 0;
+        for s in old {
+            if n >= want_old {
+                break;
+            }
+            if take(s, Reason::Rediscover, &mut chosen, &mut per_artist) {
+                n += 1;
+            }
+        }
+        // New to the listener, from the radio of the mix's songs.
+        let mut n = 0;
+        for s in radio {
+            if n >= want_new {
+                break;
+            }
+            if !self.heard(s)
+                && !self.shut_out(s, now)
+                && take(s, Reason::New, &mut chosen, &mut per_artist)
+            {
+                n += 1;
+            }
+        }
+        // Favourites fill the rest: a weighted draw, so the same few don't lead every day.
+        let mut favourites: Vec<(u32, f64)> = self
+            .liked_by(&members, now)
+            .into_iter()
+            .map(|(s, w)| {
+                let fresh = freshness(self.song_profile.get(&s).and_then(|p| p.activation(now)));
+                let weight = (w.max(0.0) + 0.1) * (1.0 + fresh.clamp(-0.9, 1.0));
+                (s, rng.uniform().powf(1.0 / weight.max(1e-6)))
+            })
+            .collect();
+        favourites.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        for (s, _) in favourites {
+            if chosen.len() >= MIX_SIZE {
+                break;
+            }
+            take(s, Reason::Artist, &mut chosen, &mut per_artist);
+        }
+        chosen.truncate(MIX_SIZE);
+        // Spread the kinds through the mix, then let each ten flow.
+        rng.shuffle(&mut chosen);
+        let mut out: Vec<Pick> = vec![];
+        for chunk in chosen.chunks(10) {
+            let candidates: Vec<Candidate> = chunk
+                .iter()
+                .map(|(s, r)| Candidate {
+                    song: *s,
+                    artist: self.song_artist[s],
+                    score: if *r == Reason::Artist { 1.0 } else { 0.5 },
+                    is_new: *r == Reason::New,
+                    community: None,
+                })
+                .collect();
+            let all: Vec<usize> = (0..candidates.len()).collect();
+            let from = out
+                .last()
+                .map(|p: &Pick| self.songs.get(&p.song.key).unwrap_or(0));
+            for i in self.in_flow(&all, &candidates, from) {
+                let (s, r) = chunk[i];
+                let about = match r {
+                    Reason::New => self.shown_artist(anchor),
+                    Reason::Artist => self.shown_artist(self.song_artist[&s]),
+                    _ => None,
+                };
+                out.push(Pick {
+                    song: self.meta[&s].clone(),
+                    score: candidates[i].score,
+                    reason: r,
+                    about,
+                    is_new: r == Reason::New,
+                });
+            }
+        }
+        out
     }
 }
 
@@ -1239,6 +1551,229 @@ pub mod tests {
             "first recent song at {} on average",
             late / 20
         );
+    }
+
+    #[test]
+    fn browsing_fast_leaves_every_song_suggestible() {
+        let mut m = Model::new(Layers::ALL);
+        let songs: Vec<Song> = (0..10)
+            .map(|i| song(&format!("b{i}"), &format!("Artist{i}")))
+            .collect();
+        // Ten Nexts in ten seconds, twice over.
+        for round in 0..2 {
+            for (i, s) in songs.iter().enumerate() {
+                m.apply(&listen(
+                    s,
+                    Outcome::SkippedEarly,
+                    Source::Listener,
+                    NOW - 100 + round * 20 + i as i64,
+                ));
+            }
+        }
+        let shut = songs
+            .iter()
+            .filter(|s| m.shut_out(m.songs.get(&s.key).unwrap(), NOW))
+            .count();
+        // Only the first four skips of each burst counted fully; none made a song unsuggestible.
+        assert_eq!(shut, 0);
+    }
+
+    #[test]
+    fn one_song_on_repeat_cannot_take_over() {
+        let mut m = Model::new(Layers::ALL);
+        let looped = song("loop", "Looper");
+        for i in 0..20 {
+            m.apply(&listen(
+                &looped,
+                Outcome::Finished,
+                Source::Taste,
+                NOW - 4_000 + i * 200,
+            ));
+        }
+        let id = m.songs.get("loop").unwrap();
+        let weight = m.song_profile[&id].pos.short(NOW);
+        assert!(weight < 2.0, "20 plays in a day weigh {weight}");
+        // The next day counts fresh.
+        m.apply(&listen(
+            &looped,
+            Outcome::Finished,
+            Source::Taste,
+            NOW + DAY,
+        ));
+        assert!(m.song_profile[&id].pos.short(NOW + DAY) > weight);
+    }
+
+    #[test]
+    fn an_untagged_library_makes_no_mix_and_names_nobody() {
+        let mut m = Model::new(Layers::ALL);
+        let mut t = NOW - 3_000;
+        for round in 0..3 {
+            for i in 0..12 {
+                let mut s = song(&format!("Track {i:02}"), "Unknown artist");
+                s.artist_key = "unknown artist".into();
+                m.apply(&listen(&s, Outcome::Finished, Source::Listener, t));
+                t += 30 + round;
+            }
+        }
+        assert!(m.mixes(NOW, 0).is_empty());
+        assert!(m.more_like(NOW, None).is_none());
+        assert_eq!(m.artist_links.nodes().count(), 0);
+    }
+
+    #[test]
+    fn a_new_profile_starts_from_the_radios_own_order() {
+        let mut m = Model::new(Layers::ALL);
+        let radio: Vec<Song> = (0..14)
+            .map(|i| song(&format!("r{i:02}"), &format!("Solo{i}")))
+            .collect();
+        let keys: Vec<String> = m
+            .next(&request(&[], &radio))
+            .into_iter()
+            .map(|p| p.song.key)
+            .collect();
+        let want: Vec<String> = radio.iter().take(10).map(|s| s.key.clone()).collect();
+        assert_eq!(keys, want);
+    }
+
+    #[test]
+    fn one_long_sitting_adds_at_most_fifty_links() {
+        let mut m = Model::new(Layers::ALL);
+        for i in 0..300 {
+            let s = song(&format!("p{i}"), &format!("Party{}", i % 40));
+            m.apply(&listen(
+                &s,
+                Outcome::Finished,
+                Source::Listener,
+                NOW - 30_000 + i * 60,
+            ));
+        }
+        assert!(m.session_links <= SESSION_LINKS);
+        let edges: usize = m
+            .heard_together
+            .nodes()
+            .map(|n| m.heard_together.neighbours(n).count())
+            .sum::<usize>()
+            / 2;
+        assert!(edges <= SESSION_LINKS as usize, "{edges} links");
+    }
+
+    /// Two groups of artists the listener plays in separate sittings.
+    fn two_tastes() -> Model {
+        let mut m = Model::new(Layers::ALL);
+        let mut t = NOW - 20 * DAY;
+        for day in 0..10 {
+            for (group, names) in [["Ana", "Ben", "Cai", "Dee"], ["Wu", "Xi", "Yo", "Zed"]]
+                .iter()
+                .enumerate()
+            {
+                for i in 0..12 {
+                    let s = song(&format!("g{group}s{i}"), names[i % 4]);
+                    m.apply(&listen(&s, Outcome::Finished, Source::Listener, t));
+                    t += 200;
+                }
+                t += 3 * 3_600;
+            }
+            t = NOW - 20 * DAY + (day + 1) * DAY;
+        }
+        m
+    }
+
+    #[test]
+    fn mixes_are_named_after_their_anchor_and_keep_their_id() {
+        let mut m = two_tastes();
+        let today = m.mixes(NOW, 100);
+        assert_eq!(today.len(), 2);
+        for mix in &today {
+            assert!(mix.name.ends_with(" Mix"), "{}", mix.name);
+            assert_eq!(
+                mix.id,
+                mix_id(&mix.name.trim_end_matches(" Mix").to_lowercase())
+            );
+            assert!(mix.seeds.len() <= MIX_RADIO_SEEDS);
+            assert!(!mix.covers.is_empty());
+        }
+        // Another day: the same mixes, other songs to grow from.
+        let tomorrow = m.mixes(NOW, 101);
+        let ids = |v: &[MixSeed]| v.iter().map(|x| x.id).collect::<Vec<_>>();
+        assert_eq!(ids(&today), ids(&tomorrow));
+    }
+
+    #[test]
+    fn a_mix_follows_its_recipe() {
+        let mut m = two_tastes();
+        let mix = m.mixes(NOW, 7).into_iter().next().unwrap();
+        let radio: Vec<Song> = (0..30)
+            .map(|i| song(&format!("fresh{i}"), &format!("New{}", i % 15)))
+            .collect();
+        let songs = m.mix_songs(mix.id, &radio, NOW, 7);
+        assert!(!songs.is_empty() && songs.len() <= MIX_SIZE);
+        let mut per: HashMap<&str, usize> = HashMap::new();
+        for p in &songs {
+            *per.entry(p.song.artist_key.as_str()).or_default() += 1;
+        }
+        assert!(per.values().all(|n| *n <= MIX_PER_ARTIST), "{per:?}");
+        let new = songs.iter().filter(|p| p.is_new).count();
+        assert!(new >= 1 && new <= (MIX_SIZE as f64 * MIX_NEW).round() as usize);
+        // Stable for the same seed, different with another.
+        let again = m.mix_songs(mix.id, &radio, NOW, 7);
+        let keys = |v: &[Pick]| v.iter().map(|p| p.song.key.clone()).collect::<Vec<_>>();
+        assert_eq!(keys(&songs), keys(&again));
+        assert_ne!(keys(&songs), keys(&m.mix_songs(mix.id, &radio, NOW, 8)));
+        assert!(
+            m.mix_songs(12345, &radio, NOW, 7).is_empty(),
+            "an unknown mix is empty"
+        );
+    }
+
+    #[test]
+    fn because_follows_the_last_song_kept() {
+        let mut m = Model::new(Layers::ALL);
+        let (a, b, c) = (song("a", "A"), song("b", "B"), song("c", "C"));
+        m.apply(&listen(
+            &a,
+            Outcome::Finished,
+            Source::Listener,
+            NOW - 3_000,
+        ));
+        m.apply(&listen(
+            &a,
+            Outcome::Finished,
+            Source::Listener,
+            NOW - 2_900,
+        ));
+        m.apply(&listen(
+            &b,
+            Outcome::Finished,
+            Source::Listener,
+            NOW - 2_000,
+        ));
+        assert_eq!(
+            m.because_seed(NOW, &[]).unwrap().key,
+            "b",
+            "the latest, not the most played"
+        );
+        m.apply(&listen(
+            &c,
+            Outcome::SkippedEarly,
+            Source::Listener,
+            NOW - 1_000,
+        ));
+        assert_eq!(
+            m.because_seed(NOW, &[]).unwrap().key,
+            "b",
+            "a skip isn't kept"
+        );
+        assert_eq!(m.because_seed(NOW, &["b".into()]).unwrap().key, "a");
+        // A's other song, so "More like A" has somewhere to grow from.
+        m.apply(&listen(
+            &song("a2", "A"),
+            Outcome::Played,
+            Source::Listener,
+            NOW - 3_100,
+        ));
+        let (artist, seed) = m.more_like(NOW, Some("a")).unwrap();
+        assert_eq!(artist, "A");
+        assert_eq!(seed.key, "a2");
     }
 
     #[test]

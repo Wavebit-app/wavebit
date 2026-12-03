@@ -132,7 +132,6 @@ const api: WavebitApi = {
   offline: {
     keep: (videoId) => invoke(Channels.offlineKeep, { videoId }),
     has: (videoIds) => invoke(Channels.offlineHas, { videoIds }),
-    online: () => invoke(Channels.offlineOnline),
     clear: () => invoke(Channels.offlineClear),
   },
   party: {
@@ -155,11 +154,15 @@ const api: WavebitApi = {
     retry: () => invoke(Channels.discordRetry),
     setPrivate: (on) => invoke(Channels.discordSetPrivate, on),
   },
+  connection: {
+    state: () => invoke(Channels.connectionState),
+    check: () => invoke(Channels.connectionCheck),
+  },
   taste: {
     played: (report) => invoke(Channels.tastePlayed, report),
     next: (request) => invoke(Channels.tasteNext, request),
     home: () => invoke(Channels.tasteHome),
-    mix: (id) => invoke(Channels.tasteMix, { id }),
+    mix: (id, refresh) => invoke(Channels.tasteMix, { id, refresh }),
     discover: () => invoke(Channels.tasteDiscover),
     block: (request) => invoke(Channels.tasteBlock, request),
     unblock: (request) => invoke(Channels.tasteUnblock, request),

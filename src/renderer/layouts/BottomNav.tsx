@@ -13,7 +13,12 @@ const TABS: {
   route: Route;
   match: Route['name'][];
 }[] = [
-  { label: 'Home', icon: House, route: { name: 'home' }, match: ['home'] },
+  {
+    label: 'Home',
+    icon: House,
+    route: { name: 'home' },
+    match: ['home', 'mix', 'mixes'],
+  },
   {
     label: 'Explore',
     icon: Telescope,

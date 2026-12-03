@@ -67,6 +67,11 @@ impl Profile {
         }
     }
 
+    /// When it was last kept (finished or played), if lately.
+    pub fn last_kept(&self) -> Option<i64> {
+        self.recent.back().copied()
+    }
+
     pub fn heard(&self) -> bool {
         self.first_heard.is_some()
     }

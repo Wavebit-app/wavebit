@@ -24,6 +24,7 @@ export function Shelf({
   source,
   onOpen,
   action,
+  lead,
   kind,
   label = title,
   children,
@@ -36,6 +37,8 @@ export function Shelf({
   onOpen?: () => void;
   /** Something on the right of the title, e.g. Library's Show all. */
   action?: ReactNode;
+  /** Something before the title, e.g. Because you played's song cover. */
+  lead?: ReactNode;
   kind: ShelfKind;
   label?: string;
   children: ReactNode;
@@ -74,34 +77,37 @@ export function Shelf({
   return (
     <section aria-label={label} className="shelf mt-8">
       <div className="mb-3 flex items-end justify-between gap-4">
-        <div className="flex min-w-0 flex-col">
-          {source && (
-            <span className="text-xs font-semibold tracking-[0.04em] text-muted uppercase">
-              {source}
-            </span>
-          )}
-          <h2 className="text-[1rem] font-semibold">
-            {onOpen ? (
-              <button
-                type="button"
-                onClick={onOpen}
-                className="group/title inline-flex items-center gap-0.5 rounded-sm text-left"
-              >
-                {title}
-                <ChevronRight
-                  size={17}
-                  strokeWidth={2.5}
-                  aria-hidden
-                  className="text-muted group-hover/title:text-foreground"
-                />
-              </button>
-            ) : (
-              title
+        <div className="flex min-w-0 items-center gap-3">
+          {lead}
+          <div className="flex min-w-0 flex-col">
+            {source && (
+              <span className="text-xs font-semibold tracking-[0.04em] text-muted uppercase">
+                {source}
+              </span>
             )}
-          </h2>
-          {subtitle && (
-            <span className="truncate text-sm text-muted">{subtitle}</span>
-          )}
+            <h2 className="text-[1rem] font-semibold">
+              {onOpen ? (
+                <button
+                  type="button"
+                  onClick={onOpen}
+                  className="group/title inline-flex items-center gap-0.5 rounded-sm text-left"
+                >
+                  {title}
+                  <ChevronRight
+                    size={17}
+                    strokeWidth={2.5}
+                    aria-hidden
+                    className="text-muted group-hover/title:text-foreground"
+                  />
+                </button>
+              ) : (
+                title
+              )}
+            </h2>
+            {subtitle && (
+              <span className="truncate text-sm text-muted">{subtitle}</span>
+            )}
+          </div>
         </div>
         <div className="flex shrink-0 items-center gap-1">
           {action}

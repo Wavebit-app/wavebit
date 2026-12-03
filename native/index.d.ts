@@ -16,6 +16,18 @@ export declare class Cache {
   purgeExpired(): number
 }
 
+export declare class Connectivity {
+  /** `on_change` gets the state as JSON each time it changes. */
+  constructor(onChange: ((arg: string) => unknown))
+  /**
+   * Check now: a stream stalled, the system says offline or online, the
+   * computer woke, or the listener pressed Try again.
+   */
+  check(): void
+  state(): NetState
+  stop(): void
+}
+
 /**
  * One Discord local RPC connection. It receives only checked display data
  * from the main process, never a credential or a path, and reports only
@@ -115,6 +127,8 @@ export declare class Party {
 
 export declare class Taste {
   constructor(path: string)
+  /** The store was damaged and Taste started fresh this launch. */
+  get recovered(): boolean
   /**
    * Learns from one listen. True when AutoPlay should drop the songs it
    * queued and start again from what the listener last kept.
@@ -128,6 +142,16 @@ export declare class Taste {
   becauseSeed(now: number, skip: Array<string>): TasteSong | null
   /** The listener's mixes: one per taste community, with songs to start from. */
   mixes(now: number): Array<TasteMix>
+  /**
+   * A mix's songs for today: favourites, new ones from `radio`, and ones
+   * loved and not heard lately. `seed` fixes the draw (the day, or a Refresh).
+   */
+  mixSongs(id: number, radio: Array<TasteSong>, now: number, seed: number): Array<TastePick>
+  /**
+   * "More like …": the artist played most this week and a song of theirs,
+   * not `avoid` (the Because row's seed).
+   */
+  moreLike(now: number, avoid?: string | undefined | null): TasteMoreLike | null
   /** "Not for me": `kind` is song or artist, `key` its key. */
   block(kind: string, key: string, at: number): void
   /**
@@ -282,6 +306,15 @@ export interface MatchInput {
 
 export declare function nativeVersion(): string
 
+export interface NetState {
+  /** online, checking, offline or limited. */
+  state: string
+  /** When it last changed, in ms since the Unix epoch. */
+  since: number
+  /** It just came back from offline or a sign-in page. */
+  back: boolean
+}
+
 /**
  * A relay address typed in Settings, or null. Settings may name one on this
  * computer or the local network; a link may not.
@@ -404,9 +437,20 @@ export interface TasteListen {
 }
 
 export interface TasteMix {
+  /** Lasting while its anchor artist leads it. */
   id: number
+  /** "<anchor artist> Mix". */
+  name: string
   artists: Array<string>
+  /** Songs its radio grows from today. */
   seeds: Array<TasteSong>
+  /** Songs whose covers make its mosaic. */
+  covers: Array<TasteSong>
+}
+
+export interface TasteMoreLike {
+  artist: string
+  seed: TasteSong
 }
 
 export interface TastePartyMember {
@@ -442,10 +486,8 @@ export interface TastePick {
 }
 
 export interface TasteRequest {
-  /** autoplay, discover, because or mix. */
+  /** autoplay, discover or because (mixes have `mix_songs`). */
   mode: string
-  /** The mix's id, for mode "mix". */
-  mix?: number
   seeds: Array<string>
   radio: Array<TasteSong>
   locals: Array<TasteSong>

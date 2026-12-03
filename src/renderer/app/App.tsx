@@ -8,6 +8,7 @@ import {
   ExplorePage,
 } from '../features/explore/ExplorePage';
 import { HomePage } from '../features/home/HomePage';
+import { MixesPage, MixPage } from '../features/home/MixPage';
 import { Onboarding } from '../features/onboarding/Onboarding';
 import { DiscordBridge } from '../features/player/DiscordBridge';
 import { player, type PlaybackOptions } from '../features/player/player';
@@ -43,6 +44,10 @@ function Page() {
       return <LibraryPage tab={route.tab} />;
     case 'album':
       return <AlbumPage albumKey={route.key} />;
+    case 'mix':
+      return <MixPage key={route.id} id={route.id} />;
+    case 'mixes':
+      return <MixesPage />;
     case 'artist':
       return <ArtistPage name={route.artist} />;
     case 'playlist':

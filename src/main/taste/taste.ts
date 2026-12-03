@@ -17,6 +17,7 @@ import type {
   TasteHome,
   TasteKeepRequest,
   TasteMixCard,
+  TasteMixPage,
   TasteNextRequest,
   TastePick,
   TastePlayed,
@@ -56,6 +57,8 @@ import {
 interface TasteState {
   /** Listening totals from before Taste were carried over once. */
   imported: boolean;
+  /** Because you played: the row's song now, and the songs that had a row lately. */
+  because: { current: string | null; used: { key: string; at: number }[] };
 }
 
 let opened: Taste | null = null;
@@ -63,7 +66,7 @@ let stateStore: Store<TasteState> | null = null;
 const state = () =>
   (stateStore ??= new Store<TasteState>({
     name: 'taste',
-    defaults: { imported: false },
+    defaults: { imported: false, because: { current: null, used: [] } },
     clearInvalidConfig: true,
   }));
 
@@ -240,11 +243,32 @@ export async function next(
 let homeCache: Promise<TasteHome> | null = null;
 
 export function home(): Promise<TasteHome> {
-  if (!learning()) return Promise.resolve({ because: null, mixes: [] });
+  if (!learning())
+    return Promise.resolve({ because: null, moreLike: null, mixes: [] });
   return (homeCache ??= buildHome().catch((error: unknown) => {
     homeCache = null;
     throw error;
   }));
+}
+
+/** A row isn't about a song that had one within this long, unless it is the latest again. */
+const BECAUSE_REST_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * The song Because you played is about: the last one finished. One that had
+ * a row in the past day is passed over (it would be the same row again),
+ * except the row showing now.
+ */
+function becauseSeed(t: Taste, now: number): TasteSong | null {
+  const memory = state().get('because');
+  const used = memory.used.filter((u) => now - u.at < BECAUSE_REST_MS);
+  const skip = used.map((u) => u.key).filter((k) => k !== memory.current);
+  const seed = t.becauseSeed(Math.floor(now / 1000), skip);
+  if (seed && seed.key !== memory.current) {
+    if (memory.current) used.push({ key: memory.current, at: now });
+    state().set('because', { current: seed.key, used: used.slice(-50) });
+  }
+  return seed;
 }
 
 async function buildHome(): Promise<TasteHome> {
@@ -252,8 +276,9 @@ async function buildHome(): Promise<TasteHome> {
   const now = nowS();
   const day = Math.floor(now / 86_400);
   let because: TasteHome['because'] = null;
-  const seedSong = t.becauseSeed(now, []);
+  const seedSong = becauseSeed(t, Date.now());
   const seed = seedSong && toPlayed(seedSong);
+  const shown: string[] = [];
   if (seedSong && seed) {
     const radio = await radioFor(seed).catch(() => []);
     const songs = picks(
@@ -268,44 +293,93 @@ async function buildHome(): Promise<TasteHome> {
         }),
       ),
     );
-    if (songs.length >= 4) because = { seed, songs };
+    if (songs.length >= 4) {
+      because = { seed, songs };
+      shown.push(...songs.map((p) => songKey(p.song.title, p.song.artist)));
+    }
   }
-  const mixes: TasteMixCard[] = t.mixes(now).map((m, i) => ({
+  let moreLike: TasteHome['moreLike'] = null;
+  const like = t.moreLike(now, seedSong?.key);
+  const likeSeed = like && toPlayed(like.seed);
+  if (like && likeSeed) {
+    const radio = await radioFor(likeSeed).catch(() => []);
+    const songs = picks(
+      t.next(
+        request({
+          mode: 'because',
+          seeds: [like.seed.key],
+          radio,
+          locals: filesNear(likeSeed, false),
+          exclude: [...shown, ...(seedSong ? [seedSong.key] : [])],
+          limit: 12,
+          seed: day + 1,
+        }),
+      ),
+    );
+    if (songs.length >= 4)
+      moreLike = { artist: primaryArtist(like.artist), seed: likeSeed, songs };
+  }
+  return { because, moreLike, mixes: mixCards(t, now) };
+}
+
+function mixCards(t: Taste, now: number): TasteMixCard[] {
+  return t.mixes(now).map((m) => ({
     id: m.id,
-    title: `Mix ${i + 1}`,
+    title: m.name,
     artists: [...new Set(m.artists.map(primaryArtist))],
-    artworks: m.seeds
+    artworks: m.covers
       .map((s) => toPlayed(s)?.artwork)
       .filter((a): a is string => !!a)
       .slice(0, 4),
   }));
-  return { because, mixes };
 }
 
-/** A mix's songs: its favourites, their radio and its files, for today. */
-export async function mix(id: number): Promise<TastePick[]> {
-  if (!learning()) return [];
+/** Today's page for each mix, keyed by mix, day and Refresh presses. */
+const mixPages = new Map<string, Promise<TasteMixPage | null>>();
+const refreshes = new Map<number, number>();
+
+/** A mix's page: its songs for today, or a fresh draw after Refresh. */
+export function mixPage(
+  id: number,
+  refresh = false,
+): Promise<TasteMixPage | null> {
+  if (!learning()) return Promise.resolve(null);
+  const day = Math.floor(nowS() / 86_400);
+  if (refresh) refreshes.set(id, (refreshes.get(id) ?? 0) + 1);
+  const draw = refreshes.get(id) ?? 0;
+  const key = `${id}:${day}:${draw}`;
+  let page = mixPages.get(key);
+  if (!page) {
+    page = buildMix(id, day * 1_000 + draw).catch(() => null);
+    mixPages.set(key, page);
+    // Only today's pages are kept.
+    for (const k of mixPages.keys())
+      if (!k.includes(`:${day}:`)) mixPages.delete(k);
+  }
+  return page;
+}
+
+async function buildMix(
+  id: number,
+  seed: number,
+): Promise<TasteMixPage | null> {
   const t = taste();
   const now = nowS();
   const found = t.mixes(now).find((m) => m.id === id);
-  if (!found) return [];
+  if (!found) return null;
   const seeds = found.seeds.map(toPlayed).filter((s): s is PlayedSong => !!s);
   const radio = (
-    await Promise.all(seeds.slice(0, 2).map((s) => radioFor(s).catch(() => [])))
+    await Promise.all(seeds.map((s) => radioFor(s).catch(() => [])))
   ).flat();
-  return picks(
-    t.next(
-      request({
-        mode: 'mix',
-        mix: id,
-        seeds: found.seeds.map((s) => s.key),
-        radio,
-        locals: seeds.flatMap((s) => filesNear(s, false)),
-        limit: 30,
-        seed: Math.floor(now / 86_400),
-      }),
-    ),
-  );
+  const songs = picks(t.mixSongs(id, radio, now, seed));
+  const card = mixCards(t, now).find((c) => c.id === id);
+  if (!card) return null;
+  return {
+    ...card,
+    songs,
+    durationMs: songs.reduce((sum, p) => sum + p.song.durationMs, 0),
+    newCount: songs.filter((p) => p.isNew).length,
+  };
 }
 
 /** Never-played files, best for this listener first (Discovery Station). */
@@ -358,8 +432,14 @@ export function blocked(): TasteBlocked[] {
 }
 
 export function stats(): TasteStats {
-  const s = taste().stats();
-  return { listens: s.listens, songs: s.songs, artists: s.artists };
+  const t = taste();
+  const s = t.stats();
+  return {
+    recovered: t.recovered,
+    listens: s.listens,
+    songs: s.songs,
+    artists: s.artists,
+  };
 }
 
 export function clear(): void {

@@ -32,6 +32,8 @@ pub struct Observed {
     pub after: Option<u32>,
     /// Two suggestions in a row were skipped early: drop the rest and start again.
     pub reseed: bool,
+    /// This listen began a new sitting.
+    pub new_session: bool,
 }
 
 impl Session {
@@ -44,7 +46,8 @@ impl Session {
         at: i64,
         was_new: bool,
     ) -> Observed {
-        if self.last_at.is_none_or(|t| at - t > GAP) {
+        let new_session = self.last_at.is_none_or(|t| at - t > GAP);
+        if new_session {
             *self = Self::default();
         }
         self.last_at = Some(at);
@@ -52,6 +55,7 @@ impl Session {
             together: vec![],
             after: None,
             reseed: false,
+            new_session,
         };
         if outcome.positive() {
             seen.together = self

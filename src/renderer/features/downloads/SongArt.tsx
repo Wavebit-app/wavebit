@@ -15,7 +15,12 @@ export function SongArt({
 >) {
   const status = useSongDownload(track);
   return (
-    <StatusArt status={status.state} fraction={status.fraction} {...art} />
+    <StatusArt
+      status={status.state}
+      fraction={status.fraction}
+      seed={track?.title}
+      {...art}
+    />
   );
 }
 

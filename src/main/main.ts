@@ -43,6 +43,7 @@ import {
   showWindow,
   trayActive,
 } from './window/tray';
+import { startConnection, stopConnection } from './services/connection';
 
 // Node tries IPv6 and IPv4 for 250 ms each by default. On a connection with
 // more latency than that, every attempt "times out" though the server is
@@ -71,6 +72,7 @@ app.on('before-quit', () => {
   quitting = true;
   leavePartyOnQuit();
   stopDiscordPresence();
+  stopConnection();
 });
 
 function openWindow(): void {
@@ -118,6 +120,7 @@ void app.whenReady().then(() => {
   registerLyricsIpc();
   registerSpotifyIpc();
   registerYouTubeIpc();
+  startConnection();
   registerTasteIpc();
   registerDownloadsIpc();
   registerOfflineIpc();

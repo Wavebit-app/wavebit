@@ -600,7 +600,11 @@ function Suggestions() {
         id="tasteLearned"
         hint={
           stats
-            ? `${count(stats.listens, 'listen')} · ${count(stats.songs, 'song')} · ${count(stats.artists, 'artist')}`
+            ? `${count(stats.listens, 'listen')} · ${count(stats.songs, 'song')} · ${count(stats.artists, 'artist')}${
+                stats.recovered
+                  ? '. Its file was damaged, so wavebit started it again; the old one is kept beside it.'
+                  : ''
+              }`
             : undefined
         }
       >
