@@ -119,6 +119,9 @@ pub struct MixSeed {
     /// "<anchor artist> Mix".
     pub name: String,
     pub artists: Vec<String>,
+    /// Its artists' keys, the anchor first: what its page is built from, so
+    /// a mix shown today still opens after the groups have moved.
+    pub members: Vec<String>,
     /// Songs its radio grows from today.
     pub seeds: Vec<Song>,
     /// Songs whose covers make its mosaic.
@@ -198,6 +201,9 @@ const LEAD_ARTIST_SONGS: f64 = 1.0;
 const WALK_CANDIDATES: usize = 200;
 const REDISCOVER_CANDIDATES: usize = 20;
 const MIX_MIN_ARTISTS: usize = 3;
+/// A mix is offered only with at least this many of the listener's own songs
+/// to play (three per artist at most), so its page is never empty, even offline.
+const MIX_MIN_SONGS: usize = 5;
 const MAX_MIXES: usize = 6;
 /// A mix's recipe: 40 songs, 60 % favourites, 25 % new, 15 % rediscover.
 const MIX_SIZE: usize = 40;
@@ -1143,21 +1149,20 @@ impl Model {
     pub fn mixes(&mut self, now: i64, day: i64) -> Vec<MixSeed> {
         self.mix_groups(now)
             .into_iter()
-            .map(|(_, artists)| {
+            .filter_map(|(_, artists)| {
                 let anchor = artists[0].0;
                 let id = mix_id(&self.artists.keys[anchor as usize]);
+                let members: HashSet<u32> = artists.iter().map(|(a, _)| *a).collect();
+                let liked = self.liked_by(&members, now);
+                if playable(&liked, &self.song_artist) < MIX_MIN_SONGS {
+                    return None;
+                }
                 let names: Vec<String> = artists
                     .iter()
                     .filter_map(|(a, _)| self.shown_artist(*a))
                     .take(6)
                     .collect();
-                let members: HashSet<u32> = artists.iter().map(|(a, _)| *a).collect();
-                let top: Vec<u32> = self
-                    .liked_by(&members, now)
-                    .into_iter()
-                    .take(8)
-                    .map(|(s, _)| s)
-                    .collect();
+                let top: Vec<u32> = liked.into_iter().take(8).map(|(s, _)| s).collect();
                 let mut rotated = top.clone();
                 rotated.sort_unstable();
                 Rng::new((day as u64) ^ u64::from(id)).shuffle(&mut rotated);
@@ -1177,13 +1182,17 @@ impl Model {
                         covers.push(m.clone());
                     }
                 }
-                MixSeed {
+                Some(MixSeed {
                     id,
                     name: format!("{} Mix", self.shown_artist(anchor).unwrap_or_default()),
                     artists: names,
+                    members: artists
+                        .iter()
+                        .map(|(a, _)| self.artists.keys[*a as usize].clone())
+                        .collect(),
                     seeds,
                     covers,
-                }
+                })
             })
             .collect()
     }
@@ -1191,16 +1200,18 @@ impl Model {
     /// A mix's songs for today (`seed` fixes the draw): 60 % favourites from
     /// its artists, 25 % new to the listener from `radio`, 15 % loved and not
     /// heard lately; no more than 3 per artist; in groups of ten that flow.
-    pub fn mix_songs(&mut self, id: u32, radio: &[Song], now: i64, seed: u64) -> Vec<Pick> {
-        let groups = self.mix_groups(now);
-        let Some((_, artists)) = groups
-            .into_iter()
-            .find(|(_, a)| mix_id(&self.artists.keys[a[0].0 as usize]) == id)
-        else {
+    /// `members` are the artist keys `mixes` gave (the anchor first), so the
+    /// page doesn't depend on today's groups still being the same.
+    pub fn mix_songs(&mut self, members: &[String], radio: &[Song], now: i64, seed: u64) -> Vec<Pick> {
+        let artists: Vec<u32> = members
+            .iter()
+            .filter_map(|k| self.artists.get(k))
+            .filter(|a| !self.blocked_artists.contains(a) && !self.placeholder(*a))
+            .collect();
+        let Some(&anchor) = artists.first() else {
             return vec![];
         };
-        let anchor = artists[0].0;
-        let members: HashSet<u32> = artists.iter().map(|(a, _)| *a).collect();
+        let members: HashSet<u32> = artists.into_iter().collect();
         let radio: Vec<u32> = radio.iter().map(|s| self.register(s)).collect();
         let mut rng = Rng::new(seed);
 
@@ -1313,6 +1324,17 @@ impl Model {
         }
         out
     }
+}
+
+/// How many of `liked` a mix can hold: three per artist at most.
+fn playable(liked: &[(u32, f64)], song_artist: &HashMap<u32, u32>) -> usize {
+    let mut per: HashMap<u32, usize> = HashMap::new();
+    for (s, _) in liked {
+        if let Some(a) = song_artist.get(s) {
+            *per.entry(*a).or_default() += 1;
+        }
+    }
+    per.values().map(|n| (*n).min(MIX_PER_ARTIST)).sum()
 }
 
 struct Context {
@@ -1705,7 +1727,7 @@ pub mod tests {
         let radio: Vec<Song> = (0..30)
             .map(|i| song(&format!("fresh{i}"), &format!("New{}", i % 15)))
             .collect();
-        let songs = m.mix_songs(mix.id, &radio, NOW, 7);
+        let songs = m.mix_songs(&mix.members, &radio, NOW, 7);
         assert!(!songs.is_empty() && songs.len() <= MIX_SIZE);
         let mut per: HashMap<&str, usize> = HashMap::new();
         for p in &songs {
@@ -1715,14 +1737,58 @@ pub mod tests {
         let new = songs.iter().filter(|p| p.is_new).count();
         assert!(new >= 1 && new <= (MIX_SIZE as f64 * MIX_NEW).round() as usize);
         // Stable for the same seed, different with another.
-        let again = m.mix_songs(mix.id, &radio, NOW, 7);
+        let again = m.mix_songs(&mix.members, &radio, NOW, 7);
         let keys = |v: &[Pick]| v.iter().map(|p| p.song.key.clone()).collect::<Vec<_>>();
         assert_eq!(keys(&songs), keys(&again));
-        assert_ne!(keys(&songs), keys(&m.mix_songs(mix.id, &radio, NOW, 8)));
+        assert_ne!(keys(&songs), keys(&m.mix_songs(&mix.members, &radio, NOW, 8)));
         assert!(
-            m.mix_songs(12345, &radio, NOW, 7).is_empty(),
-            "an unknown mix is empty"
+            m.mix_songs(&["nobody".into()], &radio, NOW, 7).is_empty(),
+            "unknown artists make no mix"
         );
+    }
+
+    #[test]
+    fn a_mix_shown_today_still_opens_after_its_group_moves_on() {
+        let mut m = two_tastes();
+        let shown = m.mixes(NOW, 7);
+        // A new favourite takes over: the groups and anchors move.
+        let mut t = NOW - 600;
+        for i in 0..40 {
+            let s = song(&format!("takeover{i}"), ["Ana", "Wu", "Newcomer"][i % 3]);
+            m.apply(&listen(&s, Outcome::Finished, Source::Listener, t));
+            t += 10;
+        }
+        let now_ids: Vec<u32> = m.mixes(NOW, 7).iter().map(|x| x.id).collect();
+        assert!(
+            shown.iter().any(|x| !now_ids.contains(&x.id)),
+            "the groups should have moved: {now_ids:?}"
+        );
+        for mix in &shown {
+            let songs = m.mix_songs(&mix.members, &[], NOW, 7);
+            assert!(songs.len() >= MIX_MIN_SONGS, "{} has {} songs", mix.name, songs.len());
+        }
+    }
+
+    #[test]
+    fn every_mix_offered_has_songs_to_play_even_offline() {
+        let mut m = two_tastes();
+        // A third group with one song each: too thin for a mix.
+        let mut t = NOW - 5 * DAY;
+        for _ in 0..4 {
+            for name in ["Thin1", "Thin2", "Thin3"] {
+                let s = song(&format!("{name} only"), name);
+                m.apply(&listen(&s, Outcome::Finished, Source::Listener, t));
+                t += 200;
+            }
+            t += 3 * 3_600;
+        }
+        let mixes = m.mixes(NOW, 7);
+        assert!(!mixes.is_empty());
+        for mix in &mixes {
+            assert!(!mix.name.starts_with("Thin"), "{} is too thin", mix.name);
+            let songs = m.mix_songs(&mix.members, &[], NOW, 7);
+            assert!(songs.len() >= MIX_MIN_SONGS, "{} has {} songs", mix.name, songs.len());
+        }
     }
 
     #[test]

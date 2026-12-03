@@ -3,8 +3,14 @@ import { test } from 'node:test';
 import type { PlayedSong } from '../../shared/schemas/library.ts';
 import type { PartyPlayback, PartyTrack } from '../../shared/schemas/party.ts';
 import {
+  MAX_MIXES,
   artistKey,
   clockOf,
+  dropMixesOf,
+  findMix,
+  keepTodaysMixes,
+  readSavedMixes,
+  type SavedMix,
   fromPlayed,
   fromRadio,
   partySignals,
@@ -168,5 +174,84 @@ test('a song heard past 30 s, AutoPlay moving on, or no change says nothing', ()
   assert.deepEqual(
     partySignals(before, playback({ track: track('ccccccccccc') })),
     [],
+  );
+});
+
+const mix = (id: number, anchor = `a${id}`): SavedMix => ({
+  id,
+  name: `${anchor} Mix`,
+  artists: [anchor, 'Other'],
+  members: [anchor, 'other'],
+  seeds: [],
+  covers: [],
+});
+
+test("a mix shown today stays today, even when Taste's groups move", () => {
+  const morning = keepTodaysMixes(null, [mix(1), mix(2)], 100);
+  // After more listening Taste no longer has mix 1, and has a new one.
+  const later = keepTodaysMixes(morning, [mix(2), mix(3)], 100);
+  assert.deepEqual(
+    later.mixes.map((m) => m.id),
+    [1, 2, 3],
+  );
+  assert.equal(findMix(later, 1)?.name, 'a1 Mix');
+});
+
+test('mixes stay at six', () => {
+  const full = keepTodaysMixes(
+    null,
+    [1, 2, 3, 4, 5, 6].map((i) => mix(i)),
+    7,
+  );
+  const later = keepTodaysMixes(full, [mix(9)], 7);
+  assert.equal(later.mixes.length, MAX_MIXES);
+  assert.equal(findMix(later, 9), null);
+});
+
+test("a new day starts from Taste's mixes and keeps yesterday's to open", () => {
+  const today = keepTodaysMixes(null, [mix(1)], 10);
+  const tomorrow = keepTodaysMixes(today, [mix(2)], 11);
+  assert.deepEqual(
+    tomorrow.mixes.map((m) => m.id),
+    [2],
+  );
+  assert.equal(findMix(tomorrow, 1)?.id, 1);
+  const later = keepTodaysMixes(tomorrow, [mix(2)], 13);
+  assert.equal(findMix(later, 1), null);
+});
+
+test("Not for me on an artist removes that artist's mix", () => {
+  const saved = keepTodaysMixes(null, [mix(1, 'ana'), mix(2, 'ben')], 5);
+  const after = dropMixesOf(saved, 'ana')!;
+  assert.deepEqual(
+    after.mixes.map((m) => m.id),
+    [2],
+  );
+});
+
+test('saved mixes are read as untrusted', () => {
+  const good = keepTodaysMixes(null, [mix(1)], 5);
+  assert.deepEqual(readSavedMixes(JSON.parse(JSON.stringify(good))), good);
+  assert.equal(readSavedMixes(null), null);
+  assert.equal(readSavedMixes({ day: 1, mixes: 'x', previous: [] }), null);
+  assert.equal(
+    readSavedMixes({
+      day: 1,
+      mixes: [{ ...mix(1), members: [] }],
+      previous: [],
+    }),
+    null,
+  );
+  assert.equal(
+    readSavedMixes({ day: 1, mixes: [{ ...mix(1), id: -1 }], previous: [] }),
+    null,
+  );
+  assert.equal(
+    readSavedMixes({
+      day: 1,
+      mixes: [{ ...mix(1), seeds: [{ key: 1 }] }],
+      previous: [],
+    }),
+    null,
   );
 });

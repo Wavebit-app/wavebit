@@ -184,6 +184,8 @@ pub struct TasteMix {
     /// "<anchor artist> Mix".
     pub name: String,
     pub artists: Vec<String>,
+    /// Its artists' keys, the anchor first: hand these back to `mix_songs`.
+    pub members: Vec<String>,
     /// Songs its radio grows from today.
     pub seeds: Vec<TasteSong>,
     /// Songs whose covers make its mosaic.
@@ -626,6 +628,7 @@ impl Taste {
                 id: m.id,
                 name: m.name,
                 artists: m.artists,
+                members: m.members,
                 seeds: m.seeds.into_iter().map(Into::into).collect(),
                 covers: m.covers.into_iter().map(Into::into).collect(),
             })
@@ -633,17 +636,19 @@ impl Taste {
     }
 
     /// A mix's songs for today: favourites, new ones from `radio`, and ones
-    /// loved and not heard lately. `seed` fixes the draw (the day, or a Refresh).
+    /// loved and not heard lately, from its `members` (the artist keys `mixes`
+    /// gave). `seed` fixes the draw (the day, or a Refresh).
     #[napi]
     pub fn mix_songs(
         &self,
-        id: u32,
+        members: Vec<String>,
         radio: Vec<TasteSong>,
         now: i64,
         seed: i64,
     ) -> Result<Vec<TastePick>> {
+        let members: Vec<String> = members.into_iter().filter(|k| k.len() <= 500).take(64).collect();
         let radio: Vec<Song> = radio.into_iter().map(Into::into).collect();
-        let picks = self.inner()?.model.mix_songs(id, &radio, now, seed as u64);
+        let picks = self.inner()?.model.mix_songs(&members, &radio, now, seed as u64);
         Ok(picks
             .into_iter()
             .map(|p| TastePick {

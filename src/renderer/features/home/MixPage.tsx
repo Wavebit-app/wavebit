@@ -50,6 +50,23 @@ export function MixPage({ id }: { id: number }) {
       </Empty>
     );
 
+  if (mix.isError && !mix.data)
+    return (
+      <Empty
+        art="playlist"
+        title="Couldn’t load this mix"
+        action={
+          <Button onPress={() => void mix.refetch()} isPending={mix.isFetching}>
+            Try again
+          </Button>
+        }
+      >
+        {offline
+          ? 'You’re offline. Its songs on this computer play once it loads.'
+          : 'Something went wrong building it. Try again in a moment.'}
+      </Empty>
+    );
+
   const page = mix.data;
   const tracks = page?.songs.map((p) => fromPick(p)) ?? [];
   const hour = new Date().getHours();
