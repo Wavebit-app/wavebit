@@ -172,3 +172,135 @@ export function partySignals(
   }
   return out;
 }
+
+// --- Made for you: today's mixes ------------------------------------------------
+
+/** A mix as Home showed it: enough to open its page all day. */
+export interface SavedMix {
+  id: number;
+  name: string;
+  artists: string[];
+  /** Its artists' keys, the anchor first (Taste's `members`). */
+  members: string[];
+  seeds: TasteSong[];
+  covers: TasteSong[];
+}
+
+/** Today's mixes, and yesterday's for a page left open over midnight. */
+export interface SavedMixes {
+  day: number;
+  mixes: SavedMix[];
+  previous: SavedMix[];
+}
+
+export const MAX_MIXES = 6;
+
+const isText = (v: unknown, max = 500): v is string =>
+  typeof v === 'string' && v.length <= max;
+const isTexts = (v: unknown, max: number): v is string[] =>
+  Array.isArray(v) && v.length <= max && v.every((x) => isText(x));
+
+function isSong(v: unknown): v is TasteSong {
+  if (!v || typeof v !== 'object') return false;
+  const s = v as Record<string, unknown>;
+  return (
+    isText(s.key) &&
+    isText(s.id) &&
+    isText(s.title) &&
+    isText(s.artist) &&
+    isText(s.artistKey) &&
+    isText(s.album) &&
+    (s.albumKey === undefined || isText(s.albumKey)) &&
+    (s.artwork === undefined || isText(s.artwork, 2048)) &&
+    (s.videoId === undefined || isText(s.videoId)) &&
+    typeof s.durationMs === 'number' &&
+    Number.isFinite(s.durationMs) &&
+    typeof s.isFile === 'boolean'
+  );
+}
+
+function isMix(v: unknown): v is SavedMix {
+  if (!v || typeof v !== 'object') return false;
+  const m = v as Record<string, unknown>;
+  return (
+    Number.isInteger(m.id) &&
+    (m.id as number) >= 0 &&
+    (m.id as number) <= 0xffff_ffff &&
+    isText(m.name) &&
+    isTexts(m.artists, 64) &&
+    isTexts(m.members, 64) &&
+    (m.members as string[]).length > 0 &&
+    Array.isArray(m.seeds) &&
+    m.seeds.length <= 16 &&
+    m.seeds.every(isSong) &&
+    Array.isArray(m.covers) &&
+    m.covers.length <= 16 &&
+    m.covers.every(isSong)
+  );
+}
+
+/** What was saved on disk, or null when it isn't the shape this build writes. */
+export function readSavedMixes(value: unknown): SavedMixes | null {
+  if (!value || typeof value !== 'object') return null;
+  const v = value as Record<string, unknown>;
+  if (
+    !Number.isInteger(v.day) ||
+    !Array.isArray(v.mixes) ||
+    v.mixes.length > MAX_MIXES ||
+    !v.mixes.every(isMix) ||
+    !Array.isArray(v.previous) ||
+    v.previous.length > MAX_MIXES ||
+    !v.previous.every(isMix)
+  )
+    return null;
+  return v as unknown as SavedMixes;
+}
+
+/**
+ * Today's mixes: the ones already shown today stay (newer covers and songs
+ * when Taste still has them), and new ones join up to six. A new day starts
+ * from Taste's mixes and keeps yesterday's to look up.
+ */
+export function keepTodaysMixes(
+  saved: SavedMixes | null,
+  fresh: SavedMix[],
+  day: number,
+): SavedMixes {
+  if (!saved || saved.day !== day)
+    return {
+      day,
+      mixes: fresh.slice(0, MAX_MIXES),
+      previous: saved && saved.day === day - 1 ? saved.mixes : [],
+    };
+  const now = new Map(fresh.map((m) => [m.id, m]));
+  const mixes = saved.mixes.map((m) => now.get(m.id) ?? m);
+  for (const m of fresh) {
+    if (mixes.length >= MAX_MIXES) break;
+    if (!mixes.some((x) => x.id === m.id)) mixes.push(m);
+  }
+  return { day, mixes, previous: saved.previous };
+}
+
+/** A mix by id, today's first. */
+export function findMix(saved: SavedMixes | null, id: number): SavedMix | null {
+  if (!saved) return null;
+  return (
+    saved.mixes.find((m) => m.id === id) ??
+    saved.previous.find((m) => m.id === id) ??
+    null
+  );
+}
+
+/** "Not for me" on an artist: their own mix goes, today and yesterday. */
+export function dropMixesOf(
+  saved: SavedMixes | null,
+  artistKey: string,
+): SavedMixes | null {
+  if (!saved) return null;
+  const keep = (m: SavedMix) => m.members[0] !== artistKey;
+  return {
+    ...saved,
+    mixes: saved.mixes.filter(keep),
+    previous: saved.previous.filter(keep),
+  };
+}

@@ -37,6 +37,12 @@ import { match, radioPool } from '../youtube/service';
 import {
   artistKey,
   clockOf,
+  dropMixesOf,
+  findMix,
+  keepTodaysMixes,
+  readSavedMixes,
+  type SavedMix,
+  type SavedMixes,
   fromFile,
   fromPartyTrack,
   fromPlayed,
@@ -59,6 +65,8 @@ interface TasteState {
   imported: boolean;
   /** Because you played: the row's song now, and the songs that had a row lately. */
   because: { current: string | null; used: { key: string; at: number }[] };
+  /** Made for you as shown today (and yesterday), so a card always opens. */
+  mixes: SavedMixes | null;
 }
 
 let opened: Taste | null = null;
@@ -66,7 +74,11 @@ let stateStore: Store<TasteState> | null = null;
 const state = () =>
   (stateStore ??= new Store<TasteState>({
     name: 'taste',
-    defaults: { imported: false, because: { current: null, used: [] } },
+    defaults: {
+      imported: false,
+      because: { current: null, used: [] },
+      mixes: null,
+    },
     clearInvalidConfig: true,
   }));
 
@@ -322,16 +334,39 @@ async function buildHome(): Promise<TasteHome> {
   return { because, moreLike, mixes: mixCards(t, now) };
 }
 
-function mixCards(t: Taste, now: number): TasteMixCard[] {
-  return t.mixes(now).map((m) => ({
+/**
+ * Today's mixes. Taste's groups move as the listener plays, so the mixes it
+ * offers are kept for the day: one shown this morning still opens tonight,
+ * and new ones join up to six (`keepTodaysMixes`).
+ */
+function todaysMixes(t: Taste, now: number): SavedMixes {
+  const fresh: SavedMix[] = t.mixes(now).map((m) => ({
     id: m.id,
-    title: m.name,
-    artists: [...new Set(m.artists.map(primaryArtist))],
-    artworks: m.covers
-      .map((s) => toPlayed(s)?.artwork)
-      .filter((a): a is string => !!a)
-      .slice(0, 4),
+    name: m.name,
+    artists: m.artists,
+    members: m.members,
+    seeds: m.seeds,
+    covers: m.covers,
   }));
+  const before = readSavedMixes(state().get('mixes'));
+  const today = keepTodaysMixes(before, fresh, Math.floor(now / 86_400));
+  if (JSON.stringify(today) !== JSON.stringify(before))
+    state().set('mixes', today);
+  return today;
+}
+
+const toCard = (m: SavedMix): TasteMixCard => ({
+  id: m.id,
+  title: m.name,
+  artists: [...new Set(m.artists.map(primaryArtist))],
+  artworks: m.covers
+    .map((s) => toPlayed(s)?.artwork)
+    .filter((a): a is string => !!a)
+    .slice(0, 4),
+});
+
+function mixCards(t: Taste, now: number): TasteMixCard[] {
+  return todaysMixes(t, now).mixes.map(toCard);
 }
 
 /** Today's page for each mix, keyed by mix, day and Refresh presses. */
@@ -350,7 +385,17 @@ export function mixPage(
   const key = `${id}:${day}:${draw}`;
   let page = mixPages.get(key);
   if (!page) {
-    page = buildMix(id, day * 1_000 + draw).catch(() => null);
+    // Only a page with songs is kept: a miss or a failure is tried again.
+    page = buildMix(id, day * 1_000 + draw).then(
+      (built) => {
+        if (!built || built.songs.length === 0) mixPages.delete(key);
+        return built;
+      },
+      (error: unknown) => {
+        mixPages.delete(key);
+        throw error;
+      },
+    );
     mixPages.set(key, page);
     // Only today's pages are kept.
     for (const k of mixPages.keys())
@@ -365,17 +410,15 @@ async function buildMix(
 ): Promise<TasteMixPage | null> {
   const t = taste();
   const now = nowS();
-  const found = t.mixes(now).find((m) => m.id === id);
+  const found = findMix(todaysMixes(t, now), id);
   if (!found) return null;
   const seeds = found.seeds.map(toPlayed).filter((s): s is PlayedSong => !!s);
   const radio = (
     await Promise.all(seeds.map((s) => radioFor(s).catch(() => [])))
   ).flat();
-  const songs = picks(t.mixSongs(id, radio, now, seed));
-  const card = mixCards(t, now).find((c) => c.id === id);
-  if (!card) return null;
+  const songs = picks(t.mixSongs(found.members, radio, now, seed));
   return {
-    ...card,
+    ...toCard(found),
     songs,
     durationMs: songs.reduce((sum, p) => sum + p.song.durationMs, 0),
     newCount: songs.filter((p) => p.isNew).length,
@@ -408,6 +451,12 @@ export function block(req: TasteBlockRequest): TasteBlocked {
       ? artistKey(req.artist)
       : songKey(req.title, req.artist);
   taste().block(req.kind, key, nowS());
+  if (req.kind === 'artist')
+    state().set(
+      'mixes',
+      dropMixesOf(readSavedMixes(state().get('mixes')), key),
+    );
+  mixPages.clear();
   changed();
   return {
     kind: req.kind,
@@ -444,6 +493,8 @@ export function stats(): TasteStats {
 
 export function clear(): void {
   taste().clear();
+  state().set('mixes', null);
+  mixPages.clear();
   changed();
 }
 

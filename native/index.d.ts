@@ -144,9 +144,10 @@ export declare class Taste {
   mixes(now: number): Array<TasteMix>
   /**
    * A mix's songs for today: favourites, new ones from `radio`, and ones
-   * loved and not heard lately. `seed` fixes the draw (the day, or a Refresh).
+   * loved and not heard lately, from its `members` (the artist keys `mixes`
+   * gave). `seed` fixes the draw (the day, or a Refresh).
    */
-  mixSongs(id: number, radio: Array<TasteSong>, now: number, seed: number): Array<TastePick>
+  mixSongs(members: Array<string>, radio: Array<TasteSong>, now: number, seed: number): Array<TastePick>
   /**
    * "More like …": the artist played most this week and a song of theirs,
    * not `avoid` (the Because row's seed).
@@ -442,6 +443,8 @@ export interface TasteMix {
   /** "<anchor artist> Mix". */
   name: string
   artists: Array<string>
+  /** Its artists' keys, the anchor first: hand these back to `mix_songs`. */
+  members: Array<string>
   /** Songs its radio grows from today. */
   seeds: Array<TasteSong>
   /** Songs whose covers make its mosaic. */
