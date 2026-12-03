@@ -30,6 +30,21 @@ test('every platform built: all three ship', () => {
   ]);
 });
 
+test('Release builds Windows and Linux only: they ship, and the Mac follows', () => {
+  assert.deepEqual(shippable(run(null).filter(Boolean)), [
+    'win32-x64',
+    'linux-x64',
+  ]);
+  assert.throws(
+    () =>
+      shippable([
+        ...run(job('Package (darwin-arm64)', 'success')),
+        job('Package (darwin-arm64)', 'success'),
+      ]),
+    /Expected one "Package \(darwin-arm64\)" job, found 2/,
+  );
+});
+
 test('no Mac was free: Windows and Linux ship now', () => {
   const mac = job('Package (darwin-arm64)', 'cancelled', []);
   assert.equal(neverStarted(mac), true);

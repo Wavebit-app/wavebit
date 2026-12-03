@@ -44,12 +44,15 @@ jobs:
     with:
       version: ${{ needs.version.outputs.version }}
       release-build: true
+      # The Mac is built by Release macOS right after this run: waiting here
+      # for a Mac GitHub may not have ends in a cancelled job and a red run.
+      platforms: '["win32-x64","linux-x64"]'
     secrets: inherit
 
   publish:
     needs: [version, ci]
-    # Runs even when the Mac build never got a machine; release-gate.mjs then
-    # decides what may ship and fails unless tests, Windows and Linux passed.
+    # release-gate.mjs decides what may ship and fails unless tests, Windows
+    # and Linux passed.
     if: ${{ !cancelled() && needs.version.result == 'success' && needs.version.outputs.published != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
