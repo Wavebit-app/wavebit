@@ -25,7 +25,7 @@ const jobs = pages.flatMap((page) => page.jobs);
 const platforms = shippable(jobs);
 if (!platforms.includes(LATER))
   console.log(
-    `::notice::No macOS machine was free, so this release goes out for Windows and Linux now; Release macOS adds ${LATER} when one is.`,
+    `::notice::This release goes out for Windows and Linux now; Release macOS adds ${LATER} as soon as GitHub has a Mac free.`,
   );
 appendFileSync(process.env.GITHUB_OUTPUT, `platforms=${platforms.join(',')}\n`);
 console.log(`Publishing ${platforms.join(', ')}`);

@@ -1,7 +1,10 @@
 name: PR policy
 
+# Plain pull_request: GitHub blocks pull_request_target on public repositories
+# by default, and this only reads the pull request and its linked issue, which
+# the read-only token of a pull request (a fork's too) can do.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, edited, synchronize, reopened, ready_for_review]
 
 permissions: {}

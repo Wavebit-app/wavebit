@@ -23,9 +23,9 @@ export const neverStarted = (job) =>
 
 /**
  * The platforms this release run may publish, from its jobs. Lint, typecheck
- * and tests, Windows and Linux must all have passed. macOS may be missing only
- * when no Mac was free; then the release goes out without it and
- * release-mac.yml adds it once one is.
+ * and tests, Windows and Linux must all have passed. Release doesn't build
+ * macOS (release-mac.yml adds it right after); a run that did, as older ones
+ * did, ships it when it built and goes without it when no Mac was free.
  */
 export function shippable(jobs) {
   const one = (name) => {
@@ -39,6 +39,8 @@ export function shippable(jobs) {
   for (const platform of REQUIRED)
     if (one(`Package (${platform})`).conclusion !== 'success')
       throw new Error(`${platform} did not build`);
+  const macs = jobs.filter((job) => named(job, `Package (${LATER})`));
+  if (macs.length === 0) return [...REQUIRED];
   const mac = one(`Package (${LATER})`);
   if (mac.conclusion === 'success') return [...PLATFORMS];
   if (neverStarted(mac)) return [...REQUIRED];

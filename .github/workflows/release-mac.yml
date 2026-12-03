@@ -1,8 +1,8 @@
 name: Release macOS
 
-# A release goes out for Windows and Linux when GitHub has no macOS machine
-# free (release-gate.mjs). This adds the Mac build to that release once one
-# is: after every Release run, every 30 minutes, or by hand.
+# Release publishes Windows and Linux (release-gate.mjs). This adds the Mac
+# build to that release as soon as GitHub has a Mac free: right after every
+# Release run, every 30 minutes until it is there, or by hand.
 on:
   workflow_run:
     workflows: [Release]
