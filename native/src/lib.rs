@@ -5,6 +5,7 @@ mod cache;
 mod discord;
 mod library;
 mod matcher;
+mod net;
 mod party;
 mod tags;
 mod taste;
@@ -15,6 +16,7 @@ use napi_derive::napi;
 pub use cache::Cache;
 pub use discord::DiscordPresence;
 pub use library::Library;
+pub use net::Connectivity;
 pub use taste::Taste;
 
 #[napi]

@@ -378,6 +378,39 @@
   [data-motion='reduced'] .playing-bars i {
     animation: none;
   }
+  /* The checking icon: its bars rise one after another (DESIGN.md › Offline banner). */
+  .wave-check path {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: wave-check 1s ease-in-out infinite;
+  }
+  .wave-check path:nth-child(2) {
+    animation-delay: 0.12s;
+  }
+  .wave-check path:nth-child(3) {
+    animation-delay: 0.24s;
+  }
+  .wave-check path:nth-child(4) {
+    animation-delay: 0.36s;
+  }
+  .wave-check path:nth-child(5) {
+    animation-delay: 0.48s;
+  }
+  [data-motion='off'] .wave-check path,
+  [data-motion='reduced'] .wave-check path {
+    animation: none;
+  }
+  @keyframes wave-check {
+    0%,
+    100% {
+      transform: scaleY(0.45);
+      opacity: 0.55;
+    }
+    50% {
+      transform: scaleY(1);
+      opacity: 1;
+    }
+  }
   @keyframes playing-bar {
     from {
       transform: scaleY(0.3);

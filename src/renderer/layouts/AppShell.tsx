@@ -12,6 +12,7 @@ import { DownloadsSheet } from '../features/downloads/DownloadsSheet';
 import { FullPlayer } from '../features/player/FullPlayer';
 import { YouTubeStage } from '../features/player/YouTubeStage';
 import { MiniPlayer, PlayerBar } from '../features/player/PlayerBar';
+import { OfflineBanner } from './OfflineBanner';
 import { LyricsPanel } from '../features/lyrics/LyricsPanel';
 import { NowPlayingPanel } from '../features/player/NowPlayingPanel';
 import { QueuePanel } from '../features/player/QueuePanel';
@@ -172,6 +173,7 @@ export function AppShell({
               </>
             )}
           </div>
+          {!compact && <OfflineBanner />}
           {!compact && <PlayerBar />}
         </div>
         {/* No z-index: the drawer's buttons have to sit above the video stage. */}
@@ -184,6 +186,7 @@ export function AppShell({
         <YouTubeStage />
         {compact && !Drawer && (
           <div className="pointer-events-none fixed inset-x-4 bottom-[calc(12px+env(safe-area-inset-bottom,0px)+env(keyboard-inset-height,0px))] z-30 flex flex-col gap-2">
+            <OfflineBanner floating />
             <MiniPlayer />
             <BottomNav />
           </div>

@@ -1,108 +1,111 @@
-import { toast } from '@heroui/react';
-import type { TasteMixCard } from '../../../shared/schemas/taste';
+import type { PlayedSong } from '../../../shared/schemas/library';
+import type { TastePick } from '../../../shared/schemas/taste';
+import { nav } from '../../app/router';
 import { Artwork } from '../../design/Artwork';
-import { menuOn } from '../../design/ContextMenu';
 import { Shelf } from '../../design/Shelf';
-import { cachedArt } from '../../lib/format';
+import { WaveGlyph } from '../../design/WaveIcons';
 import { useSettings, useTasteHome } from '../../lib/queries';
-import { stationMenu } from '../menus/menus';
 import { TrackCell } from '../library/Tiles';
 import { fromPick, player } from '../player/player';
+import { MixCard } from './MixCard';
 
-/** Plays a mix as a station: today's songs from its group of artists. */
-async function playMix(mix: TasteMixCard) {
-  try {
-    const picks = await window.wavebit.taste.mix(mix.id);
-    if (picks.length === 0) toast(`${mix.title} has nothing to play yet`);
-    else
-      player.playList(
-        picks.map((p) => fromPick(p)),
-        0,
-        mix.title,
-      );
-  } catch {
-    toast(`Couldn’t load ${mix.title}`);
-  }
-}
-
-/** Four covers from the mix in a square; a flat cell stands in for a missing one. */
-function Mosaic({ artworks }: { artworks: string[] }) {
-  const cells = [0, 1, 2, 3].map((i) => artworks[i] ?? null);
+/** The seed song's cover with the waveform badge, before a row's title. */
+function SeedCover({ song }: { song: PlayedSong }) {
   return (
-    <span className="grid aspect-square w-full grid-cols-2 overflow-hidden rounded-md bg-sunken">
-      {cells.map((src, i) => (
-        <Artwork
-          key={i}
-          src={src && cachedArt(src)}
-          rounded="rounded-none"
-          className="aspect-square h-full w-full"
-        />
-      ))}
+    <span className="relative size-11 shrink-0">
+      <Artwork
+        src={song.artwork}
+        seed={song.title}
+        size={44}
+        rounded="rounded-md"
+      />
+      <span
+        aria-hidden
+        className="absolute -right-1.5 -bottom-1.5 grid size-5 place-items-center rounded-full bg-accent text-[var(--accent-foreground)] ring-2 ring-background"
+      >
+        <WaveGlyph size={12} strokeWidth={2.5} />
+      </span>
     </span>
   );
 }
 
-function MixTile({ mix }: { mix: TasteMixCard }) {
-  const names = mix.artists.slice(0, 3);
+/** A row of suggested songs that plays from the one pressed. */
+function SongsShelf({
+  source,
+  title,
+  label,
+  seed,
+  picks,
+}: {
+  source: string;
+  title: string;
+  label: string;
+  seed: PlayedSong;
+  picks: TastePick[];
+}) {
+  const row = picks.map((p) => fromPick(p));
+  if (row.length === 0) return null;
   return (
-    <button
-      type="button"
-      onClick={() => void playMix(mix)}
-      onContextMenu={menuOn(() =>
-        stationMenu(mix.title, () => void playMix(mix)),
-      )}
-      aria-label={`Play ${mix.title}: ${names.join(', ')}`}
-      className="flex min-w-0 flex-col gap-2 rounded-md text-left"
+    <Shelf
+      source={source}
+      title={title}
+      label={label}
+      lead={<SeedCover song={seed} />}
+      kind="tracks"
+      onOpen={() => player.playList(row, 0, label)}
     >
-      <Mosaic artworks={mix.artworks} />
-      <span className="flex min-w-0 flex-col">
-        <span className="truncate text-sm font-semibold">{mix.title}</span>
-        <span className="line-clamp-2 text-[0.8667rem] text-muted">
-          {names.join(', ')}
-          {mix.artists.length > 0 && ' and more'}
-        </span>
-      </span>
-    </button>
+      {row.map((t, i) => (
+        <TrackCell
+          key={`${t.id}-${i}`}
+          track={t}
+          onPlay={() => player.playList(row, i, label)}
+        />
+      ))}
+    </Shelf>
   );
 }
 
 /**
- * Taste's two shelves on Home: Made for you (one mix per group of artists the
- * listener plays together) and Because you played (their best-loved song of
- * the week). Both hide while Taste has too little to go on, or isn't learning.
+ * Taste's shelves on Home (DESIGN.md › Home): Made for you (a mix per artist
+ * the listener keeps coming back to), Because you played (the last song they
+ * kept, a new one each time) and More like (the artist of their week). All
+ * hide while Taste has too little to go on, or isn't learning.
  */
 export function TasteShelves() {
   const learning = useSettings().data?.learnFromListening ?? false;
   const home = useTasteHome(learning).data;
   if (!learning || !home) return null;
-  const because = home.because;
-  const row = because?.songs.map((p) => fromPick(p)) ?? [];
-  const title = because ? `Because you played ${because.seed.title}` : '';
+  const { because, moreLike, mixes } = home;
   return (
     <>
-      {home.mixes.length > 0 && (
-        <Shelf title="Made for you" kind="square">
-          {home.mixes.map((m) => (
-            <MixTile key={m.id} mix={m} />
+      {mixes.length > 0 && (
+        <Shelf
+          title="Made for you"
+          kind="square"
+          onOpen={() => nav.go({ name: 'mixes' })}
+        >
+          {mixes.map((m) => (
+            <MixCard key={m.id} mix={m} />
           ))}
         </Shelf>
       )}
-      {because && row.length > 0 && (
-        <Shelf
+      {because && (
+        <SongsShelf
           source="Because you played"
           title={because.seed.title}
-          label={title}
-          kind="tracks"
-          onOpen={() => player.playList(row, 0, title)}
-        >
-          {row.map((t, i) => (
-            <TrackCell
-              key={`${t.id}-${i}`}
-              track={t}
-              onPlay={() => player.playList(row, i, title)}
-            />
-          ))}
-        </Shelf>
+          label={`Because you played ${because.seed.title}`}
+          seed={because.seed}
+          picks={because.songs}
+        />
+      )}
+      {moreLike && (
+        <SongsShelf
+          source="Artists like this"
+          title={`More like ${moreLike.artist}`}
+          label={`More like ${moreLike.artist}`}
+          seed={moreLike.seed}
+          picks={moreLike.songs}
+        />
       )}
     </>
   );

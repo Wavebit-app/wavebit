@@ -8,7 +8,7 @@ import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { app, net } from 'electron';
+import { app } from 'electron';
 import { Events } from '../../shared/ipc/channels';
 import {
   outputFile,
@@ -30,8 +30,6 @@ import {
 
 /** After YouTube refuses a copy, none is asked for this long. */
 const BLOCKED_MS = 60 * 60_000;
-const PROBE_URL = 'https://www.youtube.com/generate_204';
-const PROBE_TIMEOUT_MS = 4_000;
 
 const root = () => path.join(app.getPath('userData'), 'offline-songs');
 const indexFile = () => path.join(root(), 'index.json');
@@ -144,21 +142,6 @@ export async function offlineFile(videoId: string): Promise<string | null> {
   await load();
   if (index.has(videoId)) return path.join(root(), copyName(videoId));
   return savedFileOf(videoId);
-}
-
-/** Whether YouTube can be reached right now. */
-export async function isOnline(): Promise<boolean> {
-  if (!net.isOnline()) return false;
-  try {
-    await net.fetch(PROBE_URL, {
-      method: 'HEAD',
-      cache: 'no-store',
-      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
-    });
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /** Turning the setting off removes every copy. */

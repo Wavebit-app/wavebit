@@ -145,7 +145,7 @@ export function TrackCell({
         aria-current={playing ? 'true' : undefined}
         className="flex h-14 min-w-0 flex-1 items-center gap-3 rounded-md px-2 text-left"
       >
-        <Artwork src={track.artwork} size={40} />
+        <Artwork src={track.artwork} size={40} seed={track.title} />
         <span className="flex min-w-0 flex-1 flex-col">
           <span
             className={`truncate font-medium ${playing ? 'text-accent' : ''}`}

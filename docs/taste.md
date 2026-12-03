@@ -21,6 +21,29 @@ It is not kept in `library.db`, for two reasons:
 - A scan holds that database's write lock for its whole run.
 - `Library::clear()` wipes it when the last folder goes.
 
+On open, `PRAGMA quick_check` runs first. A file that fails it (or can't be read) is renamed `taste.db.broken-<time>` and a new one is started; Settings says so in the "What wavebit learned" hint. The log is folded on open: events older than two years, or past the newest 100,000, become one `imported` event per song with the same weight, so a song once loved stays loved and the file stays small.
+
+## Mixes, Because you played, More like
+
+- **Mixes** (`model.rs mixes`, `mix_songs`). Up to six, each anchored on an artist the listener likes (communities give the artists that go with it) and named "<artist> Mix"; the id is a hash of the anchor's key, so it lasts while that artist leads. A mix is 40 songs: 60% favourites from its artists, a different rotation each day; 25% new, from the radio of three of the mix's songs (a different three each day); 15% rediscover (loved, not heard lately). At most three per artist, then flow order. The main process caches each page per id and day; Refresh draws again.
+- **Because you played** follows the last song kept (finished, or heard past the count). A seed shown in the past 24 hours is passed over for the next one back, so the row moves on.
+- **More like** takes the artist the listener played most this week (not Because's) and fills a row from the artists next to it in the graph, never their own songs.
+
+## Hardening
+
+What a single listener's history can do to the model, and what stops it:
+
+| Problem                                       | What Taste does                                                                          |
+| --------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| Browsing: Next pressed four times in a minute | Those skips count at 0.2: the listener was looking, not judging.                         |
+| One song on repeat                            | Each repeat within a day counts half the one before.                                     |
+| Untagged files ("Unknown artist", "Track 01") | Placeholder artists never become an artist signal, a mix anchor or a More like row.      |
+| A new profile                                 | Trust in the learner ramps from 20 to 100 outcomes; until then the order is the radio's. |
+| Filter bubble                                 | An artist past six songs today scores ×0.3 for the rest of the day.                      |
+| A very long sitting                           | At most 50 session links per sitting, so a party evening doesn't swamp the graph.        |
+| A growing file                                | The fold on open (above).                                                                |
+| A damaged file                                | Recovery on open (above).                                                                |
+
 ## Layers
 
 One file each. `model.rs` wires them together.
@@ -38,6 +61,7 @@ One file each. `model.rs` wires them together.
 | L8  | `model.rs`                | Each suggestion names its strongest signal: because, artist, time, rediscover, new or library.                                                                                                                                                                                                                                                 |
 | Q   | `queue.rs`                | **Shuffle:** balanced shuffle (Fiedler; Spotify 2014) with Spotify's 2025 "fewer repeats". **Flow:** the order of a refill that flows best (Held–Karp, exact up to 12 songs, never one artist twice in a row). **Queue repair** after a quick skip, and **smart shuffle**.                                                                     |
 | P   | `group.rs`                | Listen together, fairly. See below.                                                                                                                                                                                                                                                                                                            |
+|     | `../net.rs`               | Not Taste: the connection check behind the offline banner. DNS, TCP 443 and an HTTPS `generate_204` at once; two rounds must agree; back-off 2–30 s with jitter; nothing sent while online. Tested against local servers (204, a portal's 200 and 302, a closed port, a silent server).                                                        |
 |     | `rng.rs`                  | SplitMix64, Marsaglia–Tsang gamma and Beta draws, so a seed gives the same answer on every build.                                                                                                                                                                                                                                              |
 
 ## Listen together
@@ -126,7 +150,7 @@ These tests catch regressions. They are not proof about real listeners.
   - Shuffle is Taste's, and smart shuffle mixes suggestions in (`queueRules.ts`).
 - **UI**:
   - Reason lines in the queue and the party drawer (`SuggestionLine.tsx`, words in `reasonText.ts`).
-  - Made for you and Because you played on Home (`home/TasteShelves.tsx`), and Discovery Station ranked.
+  - Made for you, Because you played and More like on Home (`home/TasteShelves.tsx`, `home/MixCard.tsx`), each mix's page (`home/MixPage.tsx`), and Discovery Station ranked.
   - Not for me and Less from … in song menus, with Undo.
   - Settings › Playback › Suggestions, with the Not for me sheet and Clear.
 

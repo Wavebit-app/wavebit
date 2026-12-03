@@ -292,7 +292,7 @@ fn run(layers: Layers, seed: u64) -> Report {
     }
 
     // How pure the listener's mixes are, by the genres of their seed songs.
-    let mixes = model.mixes(START + DAYS * DAY);
+    let mixes = model.mixes(START + DAYS * DAY, DAYS);
     let purity: Vec<f64> = mixes
         .iter()
         .filter(|m| !m.seeds.is_empty())

@@ -17,13 +17,14 @@ import {
   discover,
   home,
   keepQueued,
-  mix,
+  mixPage,
   next,
   played,
   shuffle,
   stats,
   unblock,
 } from '../taste/taste';
+import { checkConnection, connectionState } from '../services/connection';
 import { handle } from './handle';
 
 const NoInput = z.undefined();
@@ -31,12 +32,16 @@ const NoInput = z.undefined();
 const STATION = 100;
 
 export function registerTasteIpc(): void {
+  handle(Channels.connectionState, NoInput, () => connectionState());
+  handle(Channels.connectionCheck, NoInput, () => checkConnection());
   handle(Channels.tastePlayed, TastePlayedSchema, (report) => played(report));
   handle(Channels.tasteNext, TasteNextSchema, (request) =>
     next(request, partySession()),
   );
   handle(Channels.tasteHome, NoInput, () => home());
-  handle(Channels.tasteMix, TasteMixSchema, ({ id }) => mix(id));
+  handle(Channels.tasteMix, TasteMixSchema, ({ id, refresh }) =>
+    mixPage(id, refresh),
+  );
   handle(Channels.tasteDiscover, NoInput, () => discover(STATION));
   handle(Channels.tasteBlock, TasteBlockSchema, (request) => block(request));
   handle(Channels.tasteUnblock, TasteUnblockSchema, (request) =>

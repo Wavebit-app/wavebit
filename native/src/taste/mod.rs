@@ -151,10 +151,8 @@ pub struct TasteListen {
 
 #[napi(object)]
 pub struct TasteRequest {
-    /// autoplay, discover, because or mix.
+    /// autoplay, discover or because (mixes have `mix_songs`).
     pub mode: String,
-    /// The mix's id, for mode "mix".
-    pub mix: Option<u32>,
     pub seeds: Vec<String>,
     pub radio: Vec<TasteSong>,
     pub locals: Vec<TasteSong>,
@@ -181,9 +179,21 @@ pub struct TastePick {
 
 #[napi(object)]
 pub struct TasteMix {
+    /// Lasting while its anchor artist leads it.
     pub id: u32,
+    /// "<anchor artist> Mix".
+    pub name: String,
     pub artists: Vec<String>,
+    /// Songs its radio grows from today.
     pub seeds: Vec<TasteSong>,
+    /// Songs whose covers make its mosaic.
+    pub covers: Vec<TasteSong>,
+}
+
+#[napi(object)]
+pub struct TasteMoreLike {
+    pub artist: String,
+    pub seed: TasteSong,
 }
 
 #[napi(object)]
@@ -245,6 +255,7 @@ struct Inner {
 #[napi]
 pub struct Taste {
     inner: Mutex<Inner>,
+    recovered: bool,
 }
 
 fn bad(what: &str) -> Error {
@@ -300,6 +311,80 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         conn.execute_batch("ALTER TABLE songs ADD COLUMN album_key TEXT")?;
     }
     Ok(())
+}
+
+/// Events kept as they are; older ones fold into one total per song.
+const KEEP_FOR_S: i64 = 2 * 365 * rewards::DAY;
+const MAX_EVENTS: i64 = 100_000;
+
+/// Opens, checks and loads the store; any error means it is damaged.
+fn open(path: &str, now: i64) -> rusqlite::Result<(Connection, Model)> {
+    let conn = Connection::open(path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+    if check != "ok" {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+            Some(check),
+        ));
+    }
+    conn.execute_batch(SCHEMA)?;
+    migrate(&conn)?;
+    fold(&conn, now)?;
+    let model = load(&conn)?;
+    Ok((conn, model))
+}
+
+/// Folds events older than two years, and the oldest past 100,000, into one
+/// `imported` listen per song, so the log can't grow forever. What was kept
+/// stays liked; who played what next that long ago is let go.
+fn fold(conn: &Connection, now: i64) -> rusqlite::Result<()> {
+    let total: i64 = conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
+    let over = (total - MAX_EVENTS).max(0);
+    let last_over: i64 = if over > 0 {
+        conn.query_row(
+            "SELECT seq FROM events ORDER BY seq LIMIT 1 OFFSET ?1",
+            params![over - 1],
+            |r| r.get(0),
+        )?
+    } else {
+        0
+    };
+    let cutoff = now - KEEP_FOR_S;
+    let old: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM events WHERE at < ?1 OR seq <= ?2",
+        params![cutoff, last_over],
+        |r| r.get(0),
+    )?;
+    if old == 0 {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    let kept: Vec<(String, i64, i64)> = tx
+        .prepare(
+            "SELECT key,
+               SUM(CASE WHEN outcome = 'imported' THEN plays ELSE 1 END), MAX(at)
+             FROM events
+             WHERE kind = 'listen' AND outcome IN ('finished', 'played', 'replayed', 'imported')
+               AND (at < ?1 OR seq <= ?2)
+             GROUP BY key",
+        )?
+        .query_map(params![cutoff, last_over], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    tx.execute(
+        "DELETE FROM events WHERE at < ?1 OR seq <= ?2",
+        params![cutoff, last_over],
+    )?;
+    for (key, plays, at) in kept {
+        tx.execute(
+            "INSERT INTO events (kind, key, outcome, source, at, hour, weekend, plays)
+             VALUES ('listen', ?1, 'imported', 'imported', ?2, 12, 0, ?3)",
+            params![key, at, plays.clamp(1, 10_000)],
+        )?;
+    }
+    tx.commit()
 }
 
 /// Replays the log into a fresh model.
@@ -380,19 +465,35 @@ fn block_kind(kind: &str) -> Result<bool> {
 impl Taste {
     #[napi(constructor)]
     pub fn new(path: String) -> Result<Self> {
-        let conn = Connection::open(&path).map_err(db_err)?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(db_err)?;
-        conn.execute_batch(SCHEMA).map_err(db_err)?;
-        migrate(&conn).map_err(db_err)?;
-        let model = load(&conn).map_err(db_err)?;
+        // A damaged store must never stop wavebit from starting: it is moved
+        // aside and Taste starts fresh (`recovered` says so, once).
+        let (conn, model, recovered) = match open(&path, crate::now_secs()) {
+            Ok((conn, model)) => (conn, model, false),
+            Err(_) => {
+                let aside = format!("{path}.broken-{}", crate::now_secs());
+                std::fs::rename(&path, &aside)
+                    .map_err(|e| Error::new(Status::GenericFailure, format!("taste: {e}")))?;
+                for extra in ["-wal", "-shm"] {
+                    let _ = std::fs::remove_file(format!("{path}{extra}"));
+                }
+                let (conn, model) = open(&path, crate::now_secs()).map_err(db_err)?;
+                (conn, model, true)
+            }
+        };
         Ok(Self {
             inner: Mutex::new(Inner {
                 conn,
                 model,
                 party: group::Party::default(),
             }),
+            recovered,
         })
+    }
+
+    /// The store was damaged and Taste started fresh this launch.
+    #[napi(getter)]
+    pub fn recovered(&self) -> bool {
+        self.recovered
     }
 
     fn inner(&self) -> Result<MutexGuard<'_, Inner>> {
@@ -473,11 +574,10 @@ impl Taste {
     /// What to play next, best first, each with its reason.
     #[napi]
     pub fn next(&self, req: TasteRequest) -> Result<Vec<TastePick>> {
-        let mode = match (req.mode.as_str(), req.mix) {
-            ("autoplay", _) => Mode::AutoPlay,
-            ("discover", _) => Mode::Discover,
-            ("because", _) => Mode::Because,
-            ("mix", Some(id)) => Mode::Mix(id),
+        let mode = match req.mode.as_str() {
+            "autoplay" => Mode::AutoPlay,
+            "discover" => Mode::Discover,
+            "because" => Mode::Because,
             _ => return Err(bad("unknown mode")),
         };
         let request = Request {
@@ -516,17 +616,58 @@ impl Taste {
     /// The listener's mixes: one per taste community, with songs to start from.
     #[napi]
     pub fn mixes(&self, now: i64) -> Result<Vec<TasteMix>> {
+        let day = now.div_euclid(rewards::DAY);
         Ok(self
             .inner()?
             .model
-            .mixes(now)
+            .mixes(now, day)
             .into_iter()
             .map(|m| TasteMix {
                 id: m.id,
+                name: m.name,
                 artists: m.artists,
                 seeds: m.seeds.into_iter().map(Into::into).collect(),
+                covers: m.covers.into_iter().map(Into::into).collect(),
             })
             .collect())
+    }
+
+    /// A mix's songs for today: favourites, new ones from `radio`, and ones
+    /// loved and not heard lately. `seed` fixes the draw (the day, or a Refresh).
+    #[napi]
+    pub fn mix_songs(
+        &self,
+        id: u32,
+        radio: Vec<TasteSong>,
+        now: i64,
+        seed: i64,
+    ) -> Result<Vec<TastePick>> {
+        let radio: Vec<Song> = radio.into_iter().map(Into::into).collect();
+        let picks = self.inner()?.model.mix_songs(id, &radio, now, seed as u64);
+        Ok(picks
+            .into_iter()
+            .map(|p| TastePick {
+                song: p.song.into(),
+                score: p.score,
+                reason: p.reason.name().to_owned(),
+                about: p.about,
+                is_new: p.is_new,
+            })
+            .collect())
+    }
+
+    /// "More like …": the artist played most this week and a song of theirs,
+    /// not `avoid` (the Because row's seed).
+    #[napi]
+    pub fn more_like(&self, now: i64, avoid: Option<String>) -> Result<Option<TasteMoreLike>> {
+        Ok(self
+            .inner()?
+            .model
+            .more_like(now, avoid.as_deref())
+            .map(|(artist, seed)| TasteMoreLike {
+                artist,
+                seed: seed.into(),
+            }))
     }
 
     /// "Not for me": `kind` is song or artist, `key` its key.
@@ -744,7 +885,6 @@ mod tests {
     fn request(mode: &str) -> TasteRequest {
         TasteRequest {
             mode: mode.into(),
-            mix: None,
             seeds: vec![],
             radio: vec![],
             locals: vec![],
@@ -845,15 +985,79 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_store_is_moved_aside_and_taste_starts_fresh() {
+        let dir = std::env::temp_dir().join(format!("wavebit-taste-broken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("taste.db");
+        std::fs::write(&path, b"this is not a database at all, just bytes").unwrap();
+        let taste = Taste::new(path.to_string_lossy().into_owned()).unwrap();
+        assert!(taste.recovered());
+        assert_eq!(taste.stats().unwrap().listens, 0);
+        let moved = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("taste.db.broken-")
+            });
+        assert!(moved);
+        drop(taste);
+        // A healthy store opens without recovering.
+        let again = Taste::new(path.to_string_lossy().into_owned()).unwrap();
+        assert!(!again.recovered());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn old_events_fold_into_totals_and_stay_liked() {
+        let (dir, taste) = temp("fold");
+        let old = song("old", "Then");
+        let recent = song("new", "Now");
+        let three_years = NOW - 3 * 365 * rewards::DAY;
+        for i in 0..5 {
+            taste
+                .record(listen(&old, "finished", "listener", three_years + i))
+                .unwrap();
+        }
+        taste
+            .record(listen(&recent, "finished", "listener", NOW - 100))
+            .unwrap();
+        let path = dir.join("taste.db");
+        drop(taste);
+        // Reopen as if it were now: the old listens fold into one total.
+        let conn = Connection::open(&path).unwrap();
+        fold(&conn, NOW).unwrap();
+        let (n, imported_plays): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN outcome = 'imported' THEN plays END), 0) FROM events WHERE key = 'old'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((n, imported_plays), (1, 5));
+        let model = load(&conn).unwrap();
+        let id = model.song("old").map(|s| s.key.clone());
+        assert_eq!(id.as_deref(), Some("old"));
+        assert!(
+            model.because_seed(NOW, &[]).is_some(),
+            "recent listening is untouched"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn junk_is_refused() {
         let (dir, taste) = temp("junk");
         let a = song("a", "A");
         assert!(taste.record(listen(&a, "loved", "listener", NOW)).is_err());
         assert!(taste.record(listen(&a, "finished", "aliens", NOW)).is_err());
         assert!(taste.block("album".into(), "x".into(), NOW).is_err());
-        let mut req = request("mix");
-        req.mix = None;
-        assert!(taste.next(req).is_err());
+        assert!(
+            taste.next(request("mix")).is_err(),
+            "mixes have their own call"
+        );
         assert_eq!(taste.stats().unwrap().listens, 0);
         let _ = std::fs::remove_dir_all(dir);
     }

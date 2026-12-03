@@ -35,6 +35,10 @@ export type Route =
   | { name: 'ytPage'; id: string }
   | { name: 'ytArtist'; id: string }
   | { name: 'search'; query: string }
+  /** A Made for you mix, by its lasting id. */
+  | { name: 'mix'; id: number }
+  /** All your mixes. */
+  | { name: 'mixes' }
   | { name: 'settings'; section: SettingsSection };
 
 /** What pulling a page to refresh it should ask the services again for. */

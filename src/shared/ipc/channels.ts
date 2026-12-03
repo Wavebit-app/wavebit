@@ -93,7 +93,8 @@ export const Channels = {
   downloadsDeleteTrack: 'downloads:deleteTrack',
   offlineKeep: 'offline:keep',
   offlineHas: 'offline:has',
-  offlineOnline: 'offline:online',
+  connectionState: 'connection:state',
+  connectionCheck: 'connection:check',
   offlineClear: 'offline:clear',
   updatesStatus: 'updates:status',
   updatesCheck: 'updates:check',
@@ -150,6 +151,8 @@ export const Events = {
   discordStatus: 'discord:statusChanged',
   /** Taste learned something: Home's shelves and Settings' counts are stale. */
   tasteChanged: 'taste:changed',
+  /** The Rust checker's answer changed, or a round ended (native/src/net.rs). */
+  connectionChanged: 'connection:changed',
 } as const;
 
 export type EventName = (typeof Events)[keyof typeof Events];

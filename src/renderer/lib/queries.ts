@@ -57,6 +57,7 @@ export const keys = {
   tasteHome: ['taste', 'home'] as const,
   tasteBlocked: ['taste', 'blocked'] as const,
   tasteStats: ['taste', 'stats'] as const,
+  tasteMix: (id: number) => ['taste', 'mix', id] as const,
 };
 
 // --- Scan progress pushed from the main process ------------------------------
@@ -211,6 +212,21 @@ export const useTasteHome = (enabled: boolean) =>
     // Built on a radio request; kept until Taste learns something.
     staleTime: 10 * 60 * 1000,
   });
+
+/** A mix's page: today's draw, kept for the day unless Refresh redraws it. */
+export const useTasteMix = (id: number) =>
+  useQuery({
+    queryKey: keys.tasteMix(id),
+    queryFn: () => api().taste.mix(id),
+    staleTime: 10 * 60 * 1000,
+  });
+
+/** Redraws a mix and puts the new songs on its page. */
+export async function refreshTasteMix(client: QueryClient, id: number) {
+  const page = await api().taste.mix(id, true);
+  client.setQueryData(keys.tasteMix(id), page);
+  return page;
+}
 
 export const useTasteBlocked = () =>
   useQuery({

@@ -78,11 +78,13 @@ import type {
   PartyReactionId,
   PartyState,
 } from '../schemas/party';
+import type { ConnectionState } from '../schemas/connection';
 import type { DiscordPlayback, DiscordState } from '../schemas/discord';
 import type {
   TasteBlocked,
   TasteBlockRequest,
   TasteHome,
+  TasteMixPage,
   TasteKeepRequest,
   TasteNextRequest,
   TastePick,
@@ -129,6 +131,7 @@ export interface EventPayloads {
   [Events.partyReaction]: PartyReaction;
   [Events.discordStatus]: DiscordState;
   [Events.tasteChanged]: null;
+  [Events.connectionChanged]: ConnectionState;
 }
 
 /** What the preload exposes as `window.wavebit`. */
@@ -318,8 +321,6 @@ export interface WavebitApi {
     keep(videoId: string): Promise<void>;
     /** Which of these songs can play without a connection. */
     has(videoIds: string[]): Promise<string[]>;
-    /** Whether YouTube can be reached right now. */
-    online(): Promise<boolean>;
     /** Removes every copy. */
     clear(): Promise<void>;
   };
@@ -351,6 +352,12 @@ export interface WavebitApi {
     /** Private listening: hides the card until turned off or wavebit quits. */
     setPrivate(on: boolean): Promise<void>;
   };
+  /** Whether wavebit can reach the internet, decided in Rust (native/src/net.rs). */
+  connection: {
+    state(): Promise<ConnectionState>;
+    /** Checks now; answers once a round has decided. */
+    check(): Promise<ConnectionState>;
+  };
   /** Taste: suggestions learned from what is played, kept on this computer (docs/taste.md). */
   taste: {
     /** How a listen ended. True `reseed`: drop AutoPlay's songs and start again. */
@@ -359,8 +366,8 @@ export interface WavebitApi {
     next(request: TasteNextRequest): Promise<TastePick[] | null>;
     /** Home's Because you played and Made for you. */
     home(): Promise<TasteHome>;
-    /** A mix's songs, for today. */
-    mix(id: number): Promise<TastePick[]>;
+    /** A mix's page: its songs for today, or a fresh draw with `refresh`. */
+    mix(id: number, refresh?: boolean): Promise<TasteMixPage | null>;
     /** Never-played files, best for this listener first. */
     discover(): Promise<LocalTrack[]>;
     /** "Not for me": the song or its artist is never suggested again. */

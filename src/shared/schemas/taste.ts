@@ -76,6 +76,8 @@ export const TasteMixSchema = z
       .int()
       .min(0)
       .max(2 ** 32 - 1),
+    /** Refresh: draw the mix again instead of today's. */
+    refresh: z.boolean().optional(),
   })
   .strict();
 
@@ -101,17 +103,29 @@ export interface TastePick {
 }
 
 export interface TasteMixCard {
+  /** Lasting while its anchor artist leads it. */
   id: number;
-  /** "Mix 1", "Mix 2"… biggest first. */
+  /** "<anchor artist> Mix". */
   title: string;
   artists: string[];
   /** Up to four covers for the card's mosaic. */
   artworks: string[];
 }
 
+/** A mix's own page. */
+export interface TasteMixPage extends TasteMixCard {
+  songs: TastePick[];
+  durationMs: number;
+  /** Songs new to the listener. */
+  newCount: number;
+}
+
 /** Home's shelves from Taste. */
 export interface TasteHome {
+  /** About the last song finished. */
   because: { seed: PlayedSong; songs: TastePick[] } | null;
+  /** About the artist played most this week. */
+  moreLike: { artist: string; seed: PlayedSong; songs: TastePick[] } | null;
   mixes: TasteMixCard[];
 }
 
@@ -122,6 +136,8 @@ export interface TasteBlocked {
 }
 
 export interface TasteStats {
+  /** taste.db was damaged this launch; Taste started fresh (its file was kept aside). */
+  recovered: boolean;
   listens: number;
   songs: number;
   artists: number;
