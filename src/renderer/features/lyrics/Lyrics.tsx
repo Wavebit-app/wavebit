@@ -1,5 +1,10 @@
 import { Button, Spinner } from '@heroui/react';
-import { useEffect, useRef, type CSSProperties } from 'react';
+import {
+  useCallback,
+  useLayoutEffect,
+  useRef,
+  type CSSProperties,
+} from 'react';
 import { activeLine } from '../../../shared/lrc';
 import type { LyricLine } from '../../../shared/schemas/lyrics';
 import { enabledSources, sourceLabel } from '../../../shared/lyricsSources';
@@ -20,36 +25,84 @@ const MAX_BLUR_STEPS = 3;
 function Lines({
   lines,
   size,
+  loadRevision,
 }: {
   lines: LyricLine[];
   size: 'panel' | 'full';
+  loadRevision: number;
 }) {
   const active = usePlayer((s) => activeLine(lines, s.position * 1000));
+  const seekRevision = usePlayer((s) => s.seekRevision);
+  const followedSeek = useRef(seekRevision);
   const scroller = useRef<HTMLDivElement>(null);
-  const handUntil = useRef(0);
+  const list = useRef<HTMLOListElement>(null);
+  const lastAnchor = useRef<number>(undefined);
+  const browsing = useRef<ReturnType<typeof setTimeout>>(undefined);
   const motion = useMotion();
 
-  useEffect(() => {
+  const follow = useCallback(
+    (behavior: ScrollBehavior, resized = false) => {
+      const box = scroller.current;
+      const state = player.getState();
+      if (!box?.clientHeight || state.loadRevision !== loadRevision) return;
+      const current = activeLine(lines, state.position * 1000);
+      const line = list.current?.children.item(current) as HTMLElement | null;
+      const offset = line ? line.offsetTop - box.clientHeight * ANCHOR : 0;
+      const top = Math.max(
+        0,
+        Math.min(offset, box.scrollHeight - box.clientHeight),
+      );
+      if (resized && top === lastAnchor.current) return;
+      lastAnchor.current = top;
+      box.scrollTo({ top, behavior });
+    },
+    [lines, loadRevision],
+  );
+
+  // An explicit seek resumes following even when its target is inside the same line.
+  useLayoutEffect(() => {
+    const sought = followedSeek.current !== seekRevision;
+    followedSeek.current = seekRevision;
+    if (sought) {
+      clearTimeout(browsing.current);
+      browsing.current = undefined;
+      if (scroller.current) delete scroller.current.dataset.browsing;
+    }
+    if (browsing.current === undefined) {
+      follow(sought || motion !== 'full' ? 'instant' : 'smooth');
+    }
+  }, [active, follow, motion, seekRevision]);
+
+  useLayoutEffect(() => {
     const box = scroller.current;
-    const line = box?.querySelector<HTMLElement>(`[data-line="${active}"]`);
-    if (!box || !line || Date.now() < handUntil.current) return;
-    box.scrollTo({
-      top: line.offsetTop - box.clientHeight * ANCHOR,
-      behavior: motion === 'full' ? 'smooth' : 'auto',
+    const content = list.current;
+    if (!box || !content) return;
+    const observer = new ResizeObserver(() => {
+      if (browsing.current === undefined) follow('instant', true);
     });
-  }, [active, motion]);
+    observer.observe(box);
+    observer.observe(content);
+    return () => {
+      observer.disconnect();
+      clearTimeout(browsing.current);
+      browsing.current = undefined;
+      delete box.dataset.browsing;
+    };
+  }, [follow]);
 
   // While a hand is on the scroller, every line is sharp (Blur unfocused lyrics).
-  const browsing = useRef<ReturnType<typeof setTimeout>>(undefined);
-  useEffect(() => () => clearTimeout(browsing.current), []);
   const byHand = () => {
-    handUntil.current = Date.now() + HAND_SCROLL_MS;
     const box = scroller.current;
     if (!box) return;
+    if (browsing.current === undefined) {
+      box.scrollTo({ top: box.scrollTop, behavior: 'instant' });
+    }
     box.dataset.browsing = '';
     clearTimeout(browsing.current);
     browsing.current = setTimeout(() => {
+      browsing.current = undefined;
       delete box.dataset.browsing;
+      follow(motion === 'full' ? 'smooth' : 'instant');
     }, HAND_SCROLL_MS);
   };
   return (
@@ -59,7 +112,7 @@ function Lines({
       onTouchMove={byHand}
       className={`lyrics relative min-h-0 flex-1 overflow-y-auto ${size === 'full' ? 'lyrics-full' : 'lyrics-panel'}`}
     >
-      <ol className="flex flex-col">
+      <ol ref={list} className="flex flex-col">
         {lines.map((line, i) => {
           const away = Math.abs(i - active);
           const current = i === active;
@@ -111,6 +164,7 @@ function Message({ title, line }: { title: string; line: string }) {
  */
 export function Lyrics({ size }: { size: 'panel' | 'full' }) {
   const track = usePlayer((s) => s.queue[s.index]);
+  const loadRevision = usePlayer((s) => s.loadRevision);
   const lyrics = useLyrics(track ?? null);
   const found = lyrics.data;
   const settings = useSettings().data;
@@ -162,7 +216,12 @@ export function Lyrics({ size }: { size: 'panel' | 'full' }) {
   return (
     <>
       {follow ? (
-        <Lines key={track.id} lines={found.lines} size={size} />
+        <Lines
+          key={`${track.id}:${loadRevision}`}
+          lines={found.lines}
+          size={size}
+          loadRevision={loadRevision}
+        />
       ) : (
         <div
           className={`lyrics min-h-0 flex-1 overflow-y-auto ${size === 'full' ? 'lyrics-full' : 'lyrics-panel'}`}

@@ -12,7 +12,8 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import type { CSSProperties, ReactNode } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
+import type { CSSProperties, PointerEvent, ReactNode } from 'react';
 import { clock } from '../../lib/format';
 import { player, usePlayer } from './player';
 
@@ -142,6 +143,15 @@ export function Transport({ scale = 1 }: { scale?: number }) {
   );
 }
 
+const LIVE_SEEK_MS = 100;
+
+type SeekGesture = {
+  pointerId: number;
+  loadRevision: number;
+  value?: number;
+  timer?: ReturnType<typeof setTimeout>;
+};
+
 /** The flat seek bar with times; `remaining` shows −m:ss on the right. */
 export function SeekBar({
   thick = false,
@@ -150,11 +160,106 @@ export function SeekBar({
   thick?: boolean;
   remaining?: boolean;
 }) {
-  const position = usePlayer((s) => Math.floor(s.position));
+  const elapsed = usePlayer((s) => Math.floor(s.position));
   const duration = usePlayer((s) => s.duration);
+  const loadRevision = usePlayer((s) => s.loadRevision);
   // The wave flows only while there is sound.
   const playing = usePlayer((s) => s.playing && !s.loading);
+  const gesture = useRef<SeekGesture>(undefined);
+  const [preview, setPreview] = useState<{
+    loadRevision: number;
+    value: number;
+  }>();
+  const [sliderVersion, setSliderVersion] = useState(0);
+
+  useLayoutEffect(() => {
+    const finish = (event: globalThis.PointerEvent) => {
+      const current = gesture.current;
+      if (current?.pointerId !== event.pointerId) return;
+      if (event.type === 'pointercancel') {
+        clearTimeout(current.timer);
+        gesture.current = undefined;
+        setPreview(undefined);
+        // The track can still be marked dragging when a pointer is canceled without moving.
+        setSliderVersion((version) => version + 1);
+        return;
+      }
+      // Let HeroUI deliver onChangeEnd from its window listener first.
+      clearTimeout(current.timer);
+      current.timer = setTimeout(() => {
+        if (gesture.current !== current) return;
+        gesture.current = undefined;
+        setPreview(undefined);
+      }, 0);
+    };
+    window.addEventListener('pointerup', finish);
+    window.addEventListener('pointercancel', finish, true);
+    return () => {
+      window.removeEventListener('pointerup', finish);
+      window.removeEventListener('pointercancel', finish, true);
+      clearTimeout(gesture.current?.timer);
+      gesture.current = undefined;
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    if (gesture.current?.loadRevision !== loadRevision) {
+      clearTimeout(gesture.current?.timer);
+    }
+  }, [loadRevision]);
+
+  function beginSeek(event: PointerEvent) {
+    if (
+      gesture.current ||
+      !event.isPrimary ||
+      event.button !== 0 ||
+      (event.pointerType === 'mouse' &&
+        (event.altKey || event.ctrlKey || event.metaKey))
+    )
+      return;
+    gesture.current = { pointerId: event.pointerId, loadRevision };
+  }
+
+  function changeSeek(next: number | number[]) {
+    const value = Array.isArray(next) ? next[0]! : next;
+    const current = gesture.current;
+    const revision = player.getState().loadRevision;
+    if (!current) {
+      if (revision === loadRevision) player.seek(value);
+      return;
+    }
+    if (revision !== current.loadRevision) return;
+    current.value = value;
+    setPreview({ loadRevision: revision, value });
+    if (current.timer !== undefined) return;
+    current.timer = setTimeout(() => {
+      current.timer = undefined;
+      if (
+        gesture.current === current &&
+        player.getState().loadRevision === revision
+      ) {
+        player.seek(current.value!);
+      }
+    }, LIVE_SEEK_MS);
+  }
+
+  function endSeek(next: number | number[]) {
+    const current = gesture.current;
+    if (!current) return;
+    clearTimeout(current.timer);
+    gesture.current = undefined;
+    setPreview(undefined);
+    if (
+      current.value !== undefined &&
+      player.getState().loadRevision === current.loadRevision
+    ) {
+      player.seek(Array.isArray(next) ? next[0]! : next);
+    }
+  }
+
   const max = Math.max(1, duration);
+  const position =
+    preview?.loadRevision === loadRevision ? preview.value : elapsed;
   const played = `${Math.min(100, (Math.min(position, max) / max) * 100)}%`;
   return (
     <div
@@ -166,15 +271,17 @@ export function SeekBar({
         </span>
       )}
       <Slider
+        key={sliderVersion}
         aria-label="Seek"
         minValue={0}
         maxValue={max}
         step={1}
         value={Math.min(position, max)}
-        onChange={(v) => player.seek(Array.isArray(v) ? v[0]! : v)}
+        onChange={changeSeek}
+        onChangeEnd={endSeek}
         className="wave-slider flex-1"
       >
-        <Slider.Track className="h-3">
+        <Slider.Track className="h-3" onPointerDownCapture={beginSeek}>
           {/* The rest of the song: a flat line. */}
           <span
             aria-hidden
