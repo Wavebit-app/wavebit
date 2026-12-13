@@ -1,24 +1,25 @@
-import { isRequestedVideo } from './youtubeEmbedRules';
+import { isRequestedVideo } from './youtubeEmbedRules.ts';
 
 /**
- * YouTube's official embedded player fallback, driven through its documented
- * postMessage interface (the IFrame Player API's wire format), so no YouTube
- * script runs in wavebit's own page. One iframe for the whole app, created
- * once inside the stage (YouTubeStage.tsx) and never moved, since moving an
- * iframe reloads it. Public videos prefer the direct, muted video stage.
+ * YouTube's official embedded player fallback, controlled through postMessage.
+ * The stage keeps the same iframe in place across videos.
  */
-
 const ORIGIN = 'https://www.youtube-nocookie.com';
 
 /** YouTube's player states. */
 const ENDED = 0;
 const PLAYING = 1;
+const PAUSED = 2;
 const BUFFERING = 3;
+const CUED = 5;
 
 export interface EmbedEvents {
+  /** A load, cue, or seek command reached the iframe's message channel. */
+  commandsSent?(): void;
   /** `buffering`: it means to play, but has no sound yet. */
   playing(playing: boolean, buffering: boolean): void;
-  time(position: number, duration: number): void;
+  /** Cued players can report a time before applying the requested start. */
+  time(position: number, duration: number, cued?: boolean): void;
   ended(): void;
   /** The channel behind the playing video, as YouTube's player reports it. */
   author(videoId: string, name: string): void;
@@ -26,51 +27,77 @@ export interface EmbedEvents {
   error(code: number): void;
 }
 
+interface Selection {
+  videoId: string;
+  start: number;
+  autoplay: boolean;
+}
+
+interface Frame {
+  element: HTMLIFrameElement;
+  /** The request whose video is in the iframe URL. */
+  bootstrap: Selection;
+  ready: boolean;
+  reportedVideoId: string | null;
+  playerState?: number;
+  restoreSpeed?: boolean;
+  handshake?: ReturnType<typeof setInterval>;
+}
+
+interface PlayerInfo {
+  currentTime?: unknown;
+  duration?: unknown;
+  playerState?: unknown;
+  videoData?: { video_id?: unknown; author?: unknown };
+}
+
 let host: HTMLElement | null = null;
-let frame: HTMLIFrameElement | null = null;
-let ready = false;
-let pending: { func: string; args: unknown[] }[] = [];
-let videoId: string | null = null;
-/** Last video identity actually reported by the iframe, not merely requested. */
-let reportedVideoId: string | null = null;
-let handshake: ReturnType<typeof setInterval> | undefined;
+let frame: Frame | null = null;
+let selection: Selection | null = null;
+let volume: number | undefined;
+let speed: number | undefined;
 let events: EmbedEvents | null = null;
 
-function post(func: string, args: unknown[] = []): void {
-  if (!frame?.contentWindow || !ready) {
-    pending.push({ func, args });
-    return;
-  }
-  frame.contentWindow.postMessage(
+function post(target: Frame, func: string, args: unknown[] = []): boolean {
+  const receiver = target.element.contentWindow;
+  if (!receiver) return false;
+  receiver.postMessage(
     JSON.stringify({ event: 'command', func, args }),
     ORIGIN,
   );
+  return true;
 }
 
-/** Asks the player to start reporting, until it answers (the API's own "listening" handshake). */
-function listen(): void {
-  clearInterval(handshake);
+function stopListening(target: Frame): void {
+  clearInterval(target.handshake);
+  target.handshake = undefined;
+}
+
+/** Asks the player to start reporting until it answers. */
+function listen(target: Frame): void {
+  if (frame !== target || target.ready) return;
+  stopListening(target);
   let tries = 0;
-  handshake = setInterval(() => {
-    if (ready || !frame?.contentWindow || ++tries > 60) {
-      clearInterval(handshake);
+  target.handshake = setInterval(() => {
+    const receiver = target.element.contentWindow;
+    if (frame !== target || target.ready || !receiver || ++tries > 60) {
+      stopListening(target);
       return;
     }
-    frame.contentWindow.postMessage(
+    receiver.postMessage(
       JSON.stringify({ event: 'listening', id: 1, channel: 'widget' }),
       ORIGIN,
     );
   }, 250);
 }
 
-function create(id: string, start: number, autoplay: boolean): void {
-  if (!host) return;
-  // BitChord shows a bare picture and drives playback from its own controls;
-  // the embed's documented parameters get as close: no YouTube controls,
-  // keyboard, fullscreen button, annotations or captions by default.
+function create(stage: HTMLElement, requested: Selection): void {
+  if (frame) stopListening(frame);
+  // Wait for the command channel before playing. The request can change while
+  // the iframe loads, and player commands support fractional start seconds.
   const params = new URLSearchParams({
     enablejsapi: '1',
-    autoplay: autoplay ? '1' : '0',
+    autoplay: '0',
     controls: '0',
     disablekb: '1',
     fs: '0',
@@ -78,147 +105,231 @@ function create(id: string, start: number, autoplay: boolean): void {
     cc_load_policy: '0',
     playsinline: '1',
     rel: '0',
-    start: String(Math.floor(start)),
     origin: location.origin,
   });
-  frame = document.createElement('iframe');
-  frame.title = 'YouTube video player';
-  frame.src = `${ORIGIN}/embed/${id}?${params}`;
-  frame.allow = 'autoplay; encrypted-media; picture-in-picture';
-  frame.referrerPolicy = 'strict-origin-when-cross-origin';
-  frame.setAttribute(
+  const element = document.createElement('iframe');
+  element.title = 'YouTube video player';
+  element.src = `${ORIGIN}/embed/${requested.videoId}?${params}`;
+  element.allow = 'autoplay; encrypted-media; picture-in-picture';
+  element.referrerPolicy = 'strict-origin-when-cross-origin';
+  element.setAttribute(
     'sandbox',
     'allow-scripts allow-same-origin allow-presentation allow-popups',
   );
-  frame.className = 'size-full border-0';
-  frame.addEventListener('load', listen);
-  ready = false;
-  reportedVideoId = null;
-  pending = [];
-  host.replaceChildren(frame);
+  element.className = 'size-full border-0';
+  const target: Frame = {
+    element,
+    bootstrap: requested,
+    ready: false,
+    reportedVideoId: null,
+  };
+  frame = target;
+  element.addEventListener('load', () => listen(target));
+  stage.replaceChildren(element);
+}
+
+function requestVideo(target: Frame, requested: Selection): void {
+  target.playerState = undefined;
+  if (
+    !post(target, requested.autoplay ? 'loadVideoById' : 'cueVideoById', [
+      { videoId: requested.videoId, startSeconds: requested.start },
+    ])
+  )
+    return;
+  // YouTube resets the playback rate when a different video is requested.
+  // Reapply it once the video confirms it is cued or playing, too.
+  target.restoreSpeed = true;
+  if (speed !== undefined) post(target, 'setPlaybackRate', [speed]);
+  events?.commandsSent?.();
+}
+
+function seekVideo(target: Frame, requested: Selection): void {
+  // Seeking a cued player can start playback. Cue at the new position until
+  // YouTube has confirmed it is paused in the current video.
+  if (!requested.autoplay && target.playerState !== PAUSED) {
+    requestVideo(target, requested);
+  } else if (post(target, 'seekTo', [requested.start, true])) {
+    events?.commandsSent?.();
+  }
+}
+
+function setPlayIntent(
+  autoplay: boolean,
+  command: 'playVideo' | 'pauseVideo' | 'stopVideo',
+): void {
+  if (selection) selection.autoplay = autoplay;
+  if (frame?.ready) {
+    frame.playerState = undefined;
+    post(frame, command);
+  }
+}
+
+function recordIdentity(target: Frame, info: PlayerInfo): void {
+  const id = info.videoData?.video_id;
+  if (typeof id === 'string' && id && id !== target.reportedVideoId) {
+    target.reportedVideoId = id;
+    target.playerState = undefined;
+  }
+}
+
+function reportState(
+  target: Frame,
+  state: unknown,
+  requested: Selection,
+): void {
+  if (typeof state !== 'number') return;
+  target.playerState = state;
+  if (target.restoreSpeed && (state === PLAYING || state === CUED)) {
+    target.restoreSpeed = false;
+    if (speed !== undefined) post(target, 'setPlaybackRate', [speed]);
+  }
+  if (state === ENDED) {
+    if (requested.autoplay) events?.ended();
+  } else if (state === PLAYING || state === BUFFERING) {
+    if (requested.autoplay) events?.playing(true, state === BUFFERING);
+  } else if (state === PAUSED || (state === CUED && !requested.autoplay)) {
+    events?.playing(false, false);
+  }
 }
 
 window.addEventListener('message', (e: MessageEvent) => {
-  if (e.origin !== ORIGIN || !frame || e.source !== frame.contentWindow) return;
+  const target = frame;
+  if (
+    e.origin !== ORIGIN ||
+    !target?.element.contentWindow ||
+    e.source !== target.element.contentWindow
+  )
+    return;
   let data: { event?: string; info?: unknown };
   try {
     data = typeof e.data === 'string' ? JSON.parse(e.data) : e.data;
   } catch {
     return;
   }
-  if (data.event === 'onReady' || (data.event === 'infoDelivery' && !ready)) {
-    ready = true;
-    clearInterval(handshake);
-    // State changes and errors are only sent to listeners that ask, as the API's own script does.
-    for (const name of ['onStateChange', 'onError'])
-      frame.contentWindow?.postMessage(
-        JSON.stringify({
-          event: 'command',
-          func: 'addEventListener',
-          args: [name],
-        }),
-        ORIGIN,
-      );
-    const queued = pending;
-    pending = [];
-    for (const c of queued) post(c.func, c.args);
-  }
-  // State-change events carry no video id, so only use the last video identity
-  // the iframe reported. This also rejects late playing/error events from an
-  // earlier track after the player has selected a new one.
-  if (
-    data.event === 'onStateChange' &&
-    typeof data.info === 'number' &&
-    isRequestedVideo(reportedVideoId, videoId)
-  ) {
-    if (data.info === ENDED) events?.ended();
-    else
-      events?.playing(
-        data.info === PLAYING || data.info === BUFFERING,
-        data.info === BUFFERING,
-      );
-  }
-  if (
-    data.event === 'onError' &&
-    typeof data.info === 'number' &&
-    isRequestedVideo(reportedVideoId, videoId)
-  )
-    events?.error(data.info);
-  if (
-    data.event === 'infoDelivery' &&
+  if (!data || typeof data !== 'object') return;
+  const info =
+    (data.event === 'infoDelivery' || data.event === 'initialDelivery') &&
     data.info &&
     typeof data.info === 'object'
-  ) {
-    const info = data.info as {
-      currentTime?: number;
-      duration?: number;
-      playerState?: number;
-      videoData?: { video_id?: unknown; author?: unknown };
-    };
-    const { video_id: videoId, author } = info.videoData ?? {};
-    if (typeof videoId === 'string') reportedVideoId = videoId;
-    const isCurrent = isRequestedVideo(reportedVideoId, youtubeEmbed.current());
-    if (typeof videoId === 'string' && typeof author === 'string' && author)
-      events?.author(videoId, author);
-    if (isCurrent && typeof info.currentTime === 'number')
-      events?.time(info.currentTime, info.duration ?? 0);
-    // State changes also arrive here, often without a separate onStateChange.
-    if (isCurrent && typeof info.playerState === 'number') {
-      if (info.playerState === ENDED) events?.ended();
-      else if (info.playerState >= PLAYING)
-        events?.playing(
-          info.playerState === PLAYING || info.playerState === BUFFERING,
-          info.playerState === BUFFERING,
-        );
+      ? (data.info as PlayerInfo)
+      : null;
+  const requested = selection;
+  if (!target.ready && (data.event === 'onReady' || info)) {
+    target.ready = true;
+    stopListening(target);
+    for (const name of ['onStateChange', 'onError'])
+      post(target, 'addEventListener', [name]);
+    if (volume !== undefined) post(target, 'setVolume', [volume]);
+    if (requested) {
+      // This snapshot predates the load command. It can identify the bootstrap
+      // video, but its time and state do not describe the requested playback.
+      if (info && requested === target.bootstrap) recordIdentity(target, info);
+      requestVideo(target, requested);
     }
+    return;
+  }
+  if (!requested) return;
+  if (data.event === 'onError' && typeof data.info === 'number') {
+    // An unavailable bootstrap video can fail before the iframe names it.
+    const unreportedBootstrap =
+      requested === target.bootstrap && target.reportedVideoId === null;
+    if (
+      unreportedBootstrap ||
+      isRequestedVideo(target.reportedVideoId, requested.videoId)
+    )
+      events?.error(data.info);
+    return;
+  }
+  if (!target.ready) return;
+  if (data.event === 'initialDelivery') {
+    if (info && requested === target.bootstrap) recordIdentity(target, info);
+    return;
+  }
+  if (info) recordIdentity(target, info);
+  if (!isRequestedVideo(target.reportedVideoId, requested.videoId)) return;
+  if (data.event === 'onStateChange') {
+    reportState(target, data.info, requested);
+  } else if (info) {
+    const stillCurrent = () => frame === target && selection === requested;
+    const { video_id: id, author } = info.videoData ?? {};
+    if (id === requested.videoId && typeof author === 'string' && author)
+      events?.author(id, author);
+    if (stillCurrent() && typeof info.currentTime === 'number') {
+      const state =
+        typeof info.playerState === 'number'
+          ? info.playerState
+          : target.playerState;
+      events?.time(
+        info.currentTime,
+        typeof info.duration === 'number' ? info.duration : 0,
+        state === undefined ? undefined : state === CUED,
+      );
+    }
+    if (stillCurrent()) reportState(target, info.playerState, requested);
   }
 });
 
 export const youtubeEmbed = {
-  /** The stage mounts once; until then nothing can play. */
   attach(element: HTMLElement | null): void {
     host = element;
-    if (host && frame && !host.contains(frame)) host.replaceChildren(frame);
+    if (!element) return;
+    if (frame && !element.contains(frame.element)) {
+      stopListening(frame);
+      frame.element.remove();
+      frame = null;
+    }
+    if (!frame && selection) create(element, selection);
   },
   on(handlers: EmbedEvents): void {
     events = handlers;
   },
   current(): string | null {
-    return videoId;
+    return selection?.videoId ?? null;
   },
-  /** Forgets the previous selection while a new stream is being resolved. */
+  /** Drops this selection and its pending commands while another stream resolves. */
   invalidate(): void {
-    videoId = null;
-    reportedVideoId = null;
+    selection = null;
+    if (frame) frame.reportedVideoId = null;
   },
-  /**
-   * `reload` asks for the video again even if it is the one loaded, and makes
-   * a new player if the old one never answered (it was opened offline).
-   */
+  /** An explicit reload also replaces a frame that never answered. */
   load(id: string, start = 0, autoplay = true, reload = false): void {
-    if (!frame || (reload && !ready)) {
-      videoId = id;
-      create(id, start, autoplay);
+    if (selection?.videoId === id && !reload) {
+      const wasPlaying = selection.autoplay;
+      selection.start = start;
+      if (frame?.ready && wasPlaying !== autoplay && !autoplay)
+        setPlayIntent(false, 'pauseVideo');
+      selection.autoplay = autoplay;
+      if (frame?.ready) {
+        seekVideo(frame, selection);
+        if (autoplay) setPlayIntent(true, 'playVideo');
+      }
       return;
     }
-    if (id === videoId && !reload) {
-      post('seekTo', [start, true]);
-      if (autoplay) post('playVideo');
-      return;
+    selection = { videoId: id, start, autoplay };
+    if (host && (!frame || (reload && !frame.ready))) {
+      create(host, selection);
+    } else if (frame) {
+      frame.reportedVideoId = null;
+      if (frame.ready) requestVideo(frame, selection);
     }
-    videoId = id;
-    reportedVideoId = null;
-    post(autoplay ? 'loadVideoById' : 'cueVideoById', [
-      { videoId: id, startSeconds: Math.floor(start) },
-    ]);
   },
-  play: () => post('playVideo'),
-  pause: () => post('pauseVideo'),
-  seek: (seconds: number) => post('seekTo', [seconds, true]),
+  play(): void {
+    if (selection) setPlayIntent(true, 'playVideo');
+  },
+  pause: () => setPlayIntent(false, 'pauseVideo'),
+  seek(seconds: number): void {
+    if (!selection) return;
+    selection.start = seconds;
+    if (frame?.ready) seekVideo(frame, selection);
+  },
   /** 0–1, as the rest of the player counts it. */
-  setVolume: (volume: number) => post('setVolume', [Math.round(volume * 100)]),
-  setSpeed: (speed: number) => post('setPlaybackRate', [speed]),
-  stop(): void {
-    post('stopVideo');
+  setVolume(value: number): void {
+    volume = Math.round(value * 100);
+    if (frame?.ready) post(frame, 'setVolume', [volume]);
   },
+  setSpeed(value: number): void {
+    speed = value;
+    if (frame?.ready) post(frame, 'setPlaybackRate', [speed]);
+  },
+  stop: () => setPlayIntent(false, 'stopVideo'),
 };

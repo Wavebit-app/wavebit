@@ -1,6 +1,8 @@
 import {
   useCallback,
   useEffect,
+  useEffectEvent,
+  useLayoutEffect,
   useRef,
   useState,
   type CSSProperties,
@@ -11,6 +13,7 @@ import {
   directAudioElement,
   player,
   useDirectVideo,
+  usePlayer,
   useStreaming,
 } from './player';
 import { BACKDROP_MASK, useVideoStage } from './videoStage';
@@ -77,6 +80,203 @@ function coverBox(rect: DOMRect): CSSProperties {
   };
 }
 
+function DirectVideoPicture({
+  url,
+  leaseId,
+  backdrop,
+  placement,
+}: {
+  url: string;
+  leaseId: string | null;
+  backdrop: boolean;
+  placement: Placement | null;
+}) {
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const syncRef = useRef<(() => void) | null>(null);
+  const [rendered, setRendered] = useState(false);
+  const position = usePlayer((s) => s.position);
+  const playing = usePlayer((s) => s.playing);
+  const loading = usePlayer((s) => s.loading);
+  const seekRevision = usePlayer((s) => s.seekRevision);
+  const readClock = useEffectEvent(() => ({
+    position,
+    playing,
+    loading,
+    seekRevision,
+  }));
+
+  useLayoutEffect(() => {
+    const video = videoRef.current;
+    const audio = directAudioElement();
+    if (!video || !audio) return;
+
+    const audioSource = audio.src;
+    let active = true;
+    // A timeupdate can clear the player's loading flag before audio resumes.
+    let waiting = false;
+    let aligned = false;
+    let visible = false;
+    let lastSeek = readClock().seekRevision;
+    let playAttempt: Promise<void> | null = null;
+    const isCurrent = () =>
+      active && directAudioElement() === audio && audio.src === audioSource;
+    const showFrame = (show: boolean) => {
+      if (visible === show) return;
+      visible = show;
+      setRendered(show);
+    };
+    const pause = () => {
+      playAttempt = null;
+      if (!video.paused) video.pause();
+    };
+    const audioHeld = ({ playing, loading }: ReturnType<typeof readClock>) =>
+      !playing ||
+      loading ||
+      waiting ||
+      audio.paused ||
+      audio.seeking ||
+      audio.ended ||
+      audio.readyState < HTMLMediaElement.HAVE_FUTURE_DATA;
+    const failed = () => {
+      if (isCurrent()) player.directVideoFailed(leaseId);
+    };
+    const sync = (force = false) => {
+      if (!isCurrent()) return;
+      const clock = readClock();
+      const requestedSeek = lastSeek !== clock.seekRevision;
+      if (force || requestedSeek) aligned = false;
+      lastSeek = clock.seekRevision;
+      const hold = audioHeld(clock);
+      if (hold || !aligned) pause();
+      if (video.readyState < HTMLMediaElement.HAVE_METADATA) return;
+
+      // The requested time is available even while the audio is still loading.
+      const audioTime =
+        requestedSeek || audio.readyState < HTMLMediaElement.HAVE_METADATA
+          ? clock.position
+          : audio.currentTime;
+      const end = Number.isFinite(video.duration) ? video.duration : Infinity;
+      const target = Math.min(end, Math.max(0, audioTime));
+      const drift = video.currentTime - target;
+      const tolerance = !aligned ? 0.001 : hold ? 0.025 : 0.45;
+      if ((!aligned || hold || !video.seeking) && Math.abs(drift) > tolerance) {
+        pause();
+        showFrame(false);
+        video.playbackRate = audio.playbackRate;
+        video.currentTime = target;
+        aligned = true;
+        return;
+      }
+      if (video.seeking) return;
+      aligned = true;
+      if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA)
+        showFrame(true);
+      video.playbackRate =
+        !hold && Math.abs(drift) > 0.025
+          ? audio.playbackRate * (1 + Math.max(-0.1, Math.min(0.1, -drift)))
+          : audio.playbackRate;
+      if (
+        hold ||
+        video.ended ||
+        !video.paused ||
+        playAttempt ||
+        video.readyState < HTMLMediaElement.HAVE_FUTURE_DATA
+      )
+        return;
+
+      const attempt = video.play();
+      playAttempt = attempt;
+      void attempt.then(
+        () => {
+          if (playAttempt === attempt) playAttempt = null;
+        },
+        (error: unknown) => {
+          if (playAttempt !== attempt || !isCurrent()) return;
+          playAttempt = null;
+          if (error instanceof DOMException && error.name === 'AbortError')
+            return;
+          if (!audioHeld(readClock())) failed();
+        },
+      );
+    };
+    const update = () => sync();
+    const onAudioWaiting = () => {
+      waiting = true;
+      sync();
+    };
+    const onAudioPlaying = () => {
+      waiting = false;
+      sync();
+    };
+    const onAudioSeeking = () => sync(true);
+    const audioEvents = [
+      'loadedmetadata',
+      'play',
+      'pause',
+      'seeked',
+      'ratechange',
+      'ended',
+    ];
+    const videoEvents = ['loadedmetadata', 'loadeddata', 'seeked', 'canplay'];
+    for (const event of audioEvents) audio.addEventListener(event, update);
+    for (const event of videoEvents) video.addEventListener(event, update);
+    audio.addEventListener('waiting', onAudioWaiting);
+    audio.addEventListener('playing', onAudioPlaying);
+    audio.addEventListener('seeking', onAudioSeeking);
+    video.addEventListener('error', failed);
+    syncRef.current = update;
+
+    video.defaultMuted = true;
+    video.muted = true;
+    video.volume = 0;
+    video.src = url;
+    video.load();
+    const timer = window.setInterval(update, 250);
+    return () => {
+      active = false;
+      syncRef.current = null;
+      window.clearInterval(timer);
+      for (const event of audioEvents) audio.removeEventListener(event, update);
+      for (const event of videoEvents) video.removeEventListener(event, update);
+      audio.removeEventListener('waiting', onAudioWaiting);
+      audio.removeEventListener('playing', onAudioPlaying);
+      audio.removeEventListener('seeking', onAudioSeeking);
+      video.removeEventListener('error', failed);
+      pause();
+      video.removeAttribute('src');
+      video.load();
+    };
+  }, [url, leaseId]);
+
+  useLayoutEffect(() => {
+    syncRef.current?.();
+  }, [position, playing, loading, seekRevision]);
+
+  return (
+    <>
+      {!rendered && <div aria-hidden className="absolute inset-0 bg-black" />}
+      <video
+        ref={videoRef}
+        aria-label="Music video"
+        tabIndex={-1}
+        controls={false}
+        disablePictureInPicture
+        playsInline
+        muted
+        preload="auto"
+        crossOrigin="anonymous"
+        style={{
+          ...(backdrop && placement ? coverBox(placement.rect) : {}),
+          opacity: rendered ? 1 : 0,
+          transition: rendered ? 'opacity 240ms ease-out' : undefined,
+          objectFit: backdrop ? 'cover' : 'contain',
+        }}
+        className={backdrop ? '' : 'min-h-0 flex-1'}
+      />
+    </>
+  );
+}
+
 /**
  * Where YouTube's embedded player lives (DESIGN.md › Player › Streams). It
  * takes the box of the surface showing it: the top of the Now playing drawer,
@@ -89,87 +289,12 @@ export function YouTubeStage() {
   const compact = useSizeClass() === 'compact';
   const { surface, hidden } = useVideoStage();
   const direct = useDirectVideo();
-  const videoRef = useRef<HTMLVideoElement>(null);
-  const [rendered, setRendered] = useState(false);
   const placement = useSurfaceBox(surface, streaming && !hidden);
   const host = useCallback((el: HTMLDivElement | null) => {
     youtubeEmbed.attach(el);
   }, []);
 
-  const directVisible = direct.active && !!direct.url && !!surface && !hidden;
-  useEffect(() => {
-    const video = videoRef.current;
-    if (!video) return;
-    setRendered(false);
-    if (!directVisible || !direct.url) {
-      video.pause();
-      video.removeAttribute('src');
-      video.load();
-      return;
-    }
-    video.muted = true;
-    video.defaultMuted = true;
-    video.volume = 0;
-    video.controls = false;
-    video.playsInline = true;
-    video.preload = 'auto';
-    video.crossOrigin = 'anonymous';
-    video.src = direct.url;
-    video.load();
-    let aligned = false;
-    const sync = () => {
-      const audio = directAudioElement();
-      if (!audio || video.readyState < 1) return;
-      const audioTime = Math.max(0, audio.currentTime);
-      const drift = video.currentTime - audioTime;
-      video.playbackRate = audio.playbackRate;
-      if (!aligned) {
-        if (Math.abs(drift) > 0.025) video.currentTime = audioTime;
-        aligned = true;
-      }
-      if (audio.paused) {
-        video.pause();
-        if (!video.seeking && Math.abs(drift) > 0.04)
-          video.currentTime = audioTime;
-        return;
-      }
-      if (video.paused)
-        void video.play().catch(() => player.directVideoFailed(direct.leaseId));
-      if (video.readyState < 3) return;
-      if (Math.abs(drift) > 0.45) video.currentTime = audioTime;
-      else if (Math.abs(drift) > 0.025)
-        video.playbackRate =
-          audio.playbackRate * (1 + Math.max(-0.1, Math.min(0.1, -drift)));
-    };
-    const firstFrame = () => {
-      setRendered(true);
-      sync();
-    };
-    const failed = () => player.directVideoFailed(direct.leaseId);
-    const audio = directAudioElement();
-    video.addEventListener('loadedmetadata', sync);
-    video.addEventListener('loadeddata', firstFrame, { once: true });
-    video.addEventListener('error', failed);
-    audio?.addEventListener('play', sync);
-    audio?.addEventListener('pause', sync);
-    audio?.addEventListener('seeking', sync);
-    audio?.addEventListener('seeked', sync);
-    audio?.addEventListener('ratechange', sync);
-    const timer = window.setInterval(sync, 250);
-    return () => {
-      window.clearInterval(timer);
-      video.removeEventListener('loadedmetadata', sync);
-      video.removeEventListener('error', failed);
-      audio?.removeEventListener('play', sync);
-      audio?.removeEventListener('pause', sync);
-      audio?.removeEventListener('seeking', sync);
-      audio?.removeEventListener('seeked', sync);
-      audio?.removeEventListener('ratechange', sync);
-      video.pause();
-      video.removeAttribute('src');
-      video.load();
-    };
-  }, [direct.active, direct.url, direct.leaseId, directVisible]);
+  const directVisible = direct.active && !!surface && !hidden;
 
   // The video needs somewhere to be; a phone-width window keeps its one screen.
   const wantsDrawer = streaming && !hidden && !compact;
@@ -208,28 +333,14 @@ export function YouTubeStage() {
         }
         className={`${direct.active ? 'hidden' : backdrop ? '' : 'min-h-0 flex-1'}`}
       />
-      {direct.active && (
-        <>
-          {!rendered && (
-            <div aria-hidden className="absolute inset-0 bg-black" />
-          )}
-          <video
-            ref={videoRef}
-            aria-label="Music video"
-            tabIndex={-1}
-            controls={false}
-            disablePictureInPicture
-            playsInline
-            muted
-            style={{
-              ...(backdrop && placement ? coverBox(placement.rect) : {}),
-              opacity: rendered ? 1 : 0,
-              transition: 'opacity 240ms ease-out',
-              objectFit: backdrop ? 'cover' : 'contain',
-            }}
-            className={backdrop ? '' : 'min-h-0 flex-1'}
-          />
-        </>
+      {directVisible && direct.url && (
+        <DirectVideoPicture
+          key={direct.url}
+          url={direct.url}
+          leaseId={direct.leaseId}
+          backdrop={backdrop}
+          placement={placement}
+        />
       )}
     </section>
   );

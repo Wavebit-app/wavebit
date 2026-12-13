@@ -26,6 +26,7 @@ import { artUrl, trackUrl } from '../../lib/format';
 import { gainFor } from './gain';
 import { FLAT_BANDS, isSilent, soundTargets } from './audioEffects';
 import { newListen, REPORT_MS, tick } from './listenSampler';
+import { embedReachedEnd, PlaybackSeek, seekPosition } from './playbackSeek';
 import { autoplaySeed, dropFrom, smartOrder, startAdded } from './queueRules';
 import {
   notePoint,
@@ -93,6 +94,10 @@ export interface PlayerState {
   source: string;
   playing: boolean;
   position: number;
+  /** Changes with every explicit seek, even at the same position. */
+  seekRevision: number;
+  /** Changes when the player loads a queue entry. */
+  loadRevision: number;
   duration: number;
   volume: number;
   shuffle: boolean;
@@ -175,6 +180,8 @@ let state: PlayerState = {
   source: '',
   playing: false,
   position: 0,
+  seekRevision: 0,
+  loadRevision: 0,
   duration: 0,
   volume: 0.8,
   shuffle: false,
@@ -384,13 +391,17 @@ function applySpeed(): void {
 let sleepTimer: ReturnType<typeof setTimeout> | undefined;
 
 function pauseAll(): void {
-  if (streaming && embedStream) {
-    youtubeEmbed.pause();
-    set({ playing: false, loading: false });
-    return;
+  wantsPlay = false;
+  streamTicks = 0;
+  if (streaming && embedStream) youtubeEmbed.pause();
+  else {
+    settleBlend();
+    if (deckSource) deckSource.playAttempt++;
+    A().el.pause();
   }
-  settleBlend();
-  A().el.pause();
+  set({ playing: false, loading: false });
+  reportListening();
+  persist();
 }
 
 /** The sleep timer's pause: in a party it is this device's alone. */
@@ -816,7 +827,13 @@ function becomeCurrent(track: Playable, index: number | null): void {
     set({ upNext: state.upNext.slice(1) });
     startAddedSong(track);
   } else set({ index });
-  set({ duration: track.durationMs / 1000, error: false });
+  set({
+    duration: track.durationMs / 1000,
+    position: A().el.currentTime,
+    playing: true,
+    error: false,
+    loadRevision: state.loadRevision + 1,
+  });
   updateMediaSession(track);
   if (isFile(track.id))
     void window.wavebit.library.recordPlay(track.id).catch(() => {});
@@ -828,6 +845,7 @@ function becomeCurrent(track: Playable, index: number | null): void {
 // --- Crossfade -------------------------------------------------------------------
 
 let fadeTimer: ReturnType<typeof setTimeout> | undefined;
+let cancelBlendStart: (() => void) | undefined;
 let lastSaved = 0;
 
 function stopDeck(deck: Deck): void {
@@ -845,6 +863,8 @@ function stopDeck(deck: Deck): void {
 function settleBlend(): void {
   if (!state.blending) return;
   clearTimeout(fadeTimer);
+  cancelBlendStart?.();
+  cancelBlendStart = undefined;
   stopDeck(B());
   if (A().fade && ctx) {
     A().fade!.gain.cancelScheduledValues(ctx.currentTime);
@@ -855,8 +875,8 @@ function settleBlend(): void {
 
 function beginBlend(): void {
   const next = following();
-  // A stream can't blend: YouTube's player has no fader wavebit can reach.
-  if (!next || !ctx || isStream(next.track)) return;
+  // Crossfade is for library files on both decks.
+  if (!next || !ctx || streaming || onCopy || isStream(next.track)) return;
   const outgoing = A();
   const incoming = B();
   set({ blending: true });
@@ -868,43 +888,42 @@ function beginBlend(): void {
   applyLevel(incoming, next.track.id);
 
   // The switch happens the moment the incoming audio flows (BitChord's web player).
-  incoming.el.addEventListener(
-    'playing',
-    () => {
-      if (!ctx || incoming.trackId !== next.track.id) return;
-      const remaining = (outgoing.el.duration || 0) - outgoing.el.currentTime;
-      const length = Math.max(
-        0.5,
-        Math.min(options.crossfade, remaining / rate()),
-      );
-      const now = ctx.currentTime;
-      outgoing.fade!.gain.cancelScheduledValues(now);
-      outgoing.fade!.gain.setValueCurveAtTime(FADE_OUT, now, length);
-      incoming.fade!.gain.setValueCurveAtTime(FADE_IN, now, length);
-      active = 1 - active;
-      // The outgoing song was heard to its end, though its last seconds overlap.
-      if (loadedId) points.delete(loadedId);
-      loadedId = next.track.id;
-      becomeCurrent(next.track, next.index);
-      set({ playing: true, position: 0 });
-      fadeTimer = setTimeout(
-        () => {
-          stopDeck(outgoing);
-          if (incoming.fade && ctx) {
-            incoming.fade.gain.cancelScheduledValues(ctx.currentTime);
-            incoming.fade.gain.value = 1;
-          }
-          set({ blending: false });
-        },
-        length * 1000 + 50,
-      );
-    },
-    { once: true },
-  );
+  const start = () => {
+    if (!ctx || cancelBlendStart !== cancel || incoming.el.paused) return;
+    cancelBlendStart = undefined;
+    const remaining = (outgoing.el.duration || 0) - outgoing.el.currentTime;
+    const length = Math.max(
+      0.5,
+      Math.min(options.crossfade, remaining / rate()),
+    );
+    const now = ctx.currentTime;
+    outgoing.fade!.gain.cancelScheduledValues(now);
+    outgoing.fade!.gain.setValueCurveAtTime(FADE_OUT, now, length);
+    incoming.fade!.gain.setValueCurveAtTime(FADE_IN, now, length);
+    active = 1 - active;
+    claimDeck(incoming);
+    // The outgoing song was heard to its end, though its last seconds overlap.
+    if (loadedId) points.delete(loadedId);
+    loadedId = next.track.id;
+    becomeCurrent(next.track, next.index);
+    fadeTimer = setTimeout(
+      () => {
+        stopDeck(outgoing);
+        if (incoming.fade && ctx) {
+          incoming.fade.gain.cancelScheduledValues(ctx.currentTime);
+          incoming.fade.gain.value = 1;
+        }
+        set({ blending: false });
+      },
+      length * 1000 + 50,
+    );
+  };
+  const cancel = () => incoming.el.removeEventListener('playing', start);
+  cancelBlendStart = cancel;
+  incoming.el.addEventListener('playing', start, { once: true });
   // If the next song can't start, the current one plays to its end and moves on normally.
   void incoming.el.play().catch(() => {
-    stopDeck(incoming);
-    set({ blending: false });
+    if (cancelBlendStart === cancel) settleBlend();
   });
 }
 
@@ -972,7 +991,7 @@ export function useDirectVideo(): DirectVideoState {
   );
 }
 export function directAudioElement(): HTMLAudioElement | null {
-  return streaming && !embedStream ? A().el : null;
+  return streaming && !embedStream && deckSource ? deckSource.deck.el : null;
 }
 
 function releaseDirectStream(): void {
@@ -986,29 +1005,90 @@ function releaseDirectStream(): void {
       .catch(() => {});
   setDirectVideo(EMPTY_DIRECT_VIDEO);
 }
-/** Bumped on every load, so a slow YouTube search can't start a song that was skipped. */
+/** Bumped whenever playback changes source, including same-song recovery. */
 let streamToken = 0;
+let resolvingStream = 0;
+let wantsPlay = false;
 let endedFor: string | null = null;
 /** When YouTube's player last reported its time, and how many reports in a row have moved on. */
 let streamTimeAt = 0;
 let streamTicks = 0;
-/**
- * For a moment after a new video or a seek is asked for, YouTube still
- * reports where it was. Until it reports the place asked for (or this long
- * passes), those reports are dropped.
- */
-const ASK_HOLD_MS = 3_000;
-let askedAt = 0;
-let askedPlace = 0;
+const playbackSeek = new PlaybackSeek();
+
+interface DeckSource {
+  deck: Deck;
+  url: string;
+  playAttempt: number;
+}
+let deckSource: DeckSource | null = null;
+
 function asked(seconds: number): void {
-  askedAt = performance.now();
-  progressAt = askedAt;
-  askedPlace = seconds;
+  playbackSeek.request(seconds);
+  progressAt = performance.now();
+  streamTimeAt = 0;
   streamTicks = 0;
 }
 
+function beginSource(at: number, play: boolean): number {
+  deckSource = null;
+  wantsPlay = play;
+  asked(at);
+  return ++streamToken;
+}
+
+function claimDeck(deck: Deck): void {
+  deckSource = { deck, url: deck.el.src, playAttempt: 0 };
+}
+
+function deckReady(deck: Deck): boolean {
+  return (
+    deckSource?.deck === deck &&
+    deck.el.currentSrc === deckSource.url &&
+    deck.el.readyState >= 1
+  );
+}
+
+function applyDeckSeek(deck: Deck): void {
+  if (!deckReady(deck) || playbackSeek.target === null) return;
+  const el = deck.el;
+  const target = seekPosition(playbackSeek.target, el.duration);
+  if (el.currentTime !== target) el.currentTime = target;
+  if (!el.seeking) playbackSeek.acceptDeck();
+}
+
+function playDeck(): void {
+  const source = deckSource;
+  if (!source || !wantsPlay || !source.deck.el.paused) return;
+  const target = playbackSeek.target;
+  if (target !== null && target > 0 && !deckReady(source.deck)) return;
+  const attempt = ++source.playAttempt;
+  void source.deck.el.play().catch(() => {
+    if (deckSource !== source || source.playAttempt !== attempt || !wantsPlay)
+      return;
+    if (streaming && !embedStream) void fallbackDirectStream();
+    else {
+      wantsPlay = false;
+      set({ playing: false, loading: false });
+    }
+  });
+}
+
+function seekCurrent(seconds: number): void {
+  if (!Number.isFinite(seconds) || !player.current()) return;
+  const position = seekPosition(seconds, state.duration);
+  settleBlend();
+  asked(position);
+  set({ position, seekRevision: state.seekRevision + 1 });
+  if (streaming && embedStream) youtubeEmbed.seek(position);
+  else if (deckSource) applyDeckSeek(deckSource.deck);
+  notePlace();
+  persist();
+}
+
 function skipSoon(token: number): void {
-  setTimeout(() => token === streamToken && advance('failed'), 1500);
+  setTimeout(() => {
+    if (token === streamToken && state.error && !wantsPlay) advance('failed');
+  }, 1500);
 }
 
 /**
@@ -1040,7 +1120,9 @@ async function loadStream(
   maxHeight?: number,
   playAfterResolve = autoplay,
 ): Promise<void> {
-  const token = ++streamToken;
+  const position = seekPosition(at, 0);
+  const token = beginSource(position, playAfterResolve);
+  resolvingStream = token;
   if (!reload) directRetryUsed = false;
   const replacingStream = streaming;
   // A new queue entry can be scheduled for later. Stop the old iframe now;
@@ -1055,8 +1137,6 @@ async function loadStream(
   leaveCopy();
   streaming = true;
   streamStarted = false;
-  progressAt = performance.now();
-  asked(at);
   // Until the new video is asked for, the embed still reports the last one's time.
   loadedId = null;
   embedStream = false;
@@ -1064,15 +1144,29 @@ async function loadStream(
   settleBlend();
   A().el.pause();
   set({
-    position: at,
+    position,
     duration: track.durationMs / 1000,
     error: false,
     offline: false,
     playing: false,
-    loading: autoplay,
+    loading: wantsPlay,
   });
   updateMediaSession(track);
   persist();
+  try {
+    await resolvePlayback(track, token, autoplay, reload, maxHeight);
+  } finally {
+    if (resolvingStream === token) resolvingStream = 0;
+  }
+}
+
+async function resolvePlayback(
+  track: Playable,
+  token: number,
+  prepare: boolean,
+  reload: boolean,
+  maxHeight: number | undefined,
+): Promise<void> {
   let id = track.stream?.videoId ?? null;
   if (!id && track.stream?.match) {
     const found = await window.wavebit.youtube
@@ -1109,25 +1203,25 @@ async function loadStream(
   if (!id) {
     // A paused selection with no resolved video has nothing to cue yet. It is
     // resolved on Play, when the player can actually request the stream.
-    if (!autoplay) return;
+    if (!wantsPlay) return;
     // Without a connection, YouTube Music can't be searched: not the song's fault.
     if (isDown() || !(await checkNow())) {
-      if (token === streamToken) skipOffline();
+      if (token === streamToken && wantsPlay) skipOffline();
       return;
     }
-    if (token !== streamToken) return;
+    if (token !== streamToken || !wantsPlay) return;
+    wantsPlay = false;
     set({ error: true, playing: false, loading: false });
     skipSoon(token);
     return;
   }
-  if (!autoplay) {
+  if (!prepare && !wantsPlay) {
     // Cue known tracks ahead of a scheduled start. YouTube's cue command
     // prepares the player but does not fetch the media until Play or seek.
     if (track.stream?.isVideo && id === track.stream.videoId) {
       setDirectVideo({ ...EMPTY_DIRECT_VIDEO, active: true, videoId: id });
     } else if (!isDown()) {
-      embedStream = true;
-      youtubeEmbed.load(id, at, false);
+      startEmbed(track, id, state.position, false);
     }
     return;
   }
@@ -1135,8 +1229,8 @@ async function loadStream(
   if (isDown()) {
     const copy = await hasCopy(id);
     if (token !== streamToken) return;
-    if (copy) playCopy(track, id, at);
-    else skipOffline();
+    if (copy) playCopy(track, id, state.position, wantsPlay);
+    else if (wantsPlay) skipOffline();
     return;
   }
 
@@ -1170,36 +1264,48 @@ async function loadStream(
       directRequestId = null;
       directLeaseId = resolved.leaseId;
       embedStream = false;
-      startDirectStream(track, id, resolved, at, token, playAfterResolve);
+      startDirectStream(track, id, resolved);
       prefetchNext();
       return;
     } catch {
+      if (token !== streamToken || directRequestId !== requestId) return;
       directFailed.add(id);
-      if (token !== streamToken) return;
-      if (directRequestId === requestId) directRequestId = null;
-      // YouTube's player already refused this one: nothing is left to try.
-      if (forced) {
-        setDirectVideo(EMPTY_DIRECT_VIDEO);
-        set({ error: true, playing: false, loading: false });
-        skipSoon(token);
-        return;
-      }
+      directRequestId = null;
       void window.wavebit.youtube
         .releaseStream(requestId, null)
         .catch(() => {});
+      // YouTube's player already refused this one: nothing is left to try.
+      if (forced) {
+        const skip = wantsPlay;
+        wantsPlay = false;
+        setDirectVideo(EMPTY_DIRECT_VIDEO);
+        set({ error: true, playing: false, loading: false });
+        if (skip) skipSoon(token);
+        return;
+      }
       setDirectVideo(EMPTY_DIRECT_VIDEO);
     }
   }
 
   // Native extraction is anonymous and public-only. The existing official
   // player remains the compatibility path for restricted/unavailable streams.
-  embedStream = true;
-  youtubeEmbed.setVolume(state.volume);
-  youtubeEmbed.load(id, at, true, reload);
-  loadedId = track.id;
-  progressAt = performance.now();
-  set({ playing: true });
+  startEmbed(track, id, state.position, reload);
   prefetchNext();
+}
+
+function startEmbed(
+  track: Playable,
+  videoId: string,
+  at: number,
+  reload: boolean,
+): void {
+  embedStream = true;
+  loadedId = track.id;
+  asked(at);
+  youtubeEmbed.setVolume(state.volume);
+  youtubeEmbed.setSpeed(rate());
+  youtubeEmbed.load(videoId, at, wantsPlay, reload);
+  set({ position: at, playing: false, loading: wantsPlay, error: false });
 }
 
 let directRetryUsed = false;
@@ -1208,15 +1314,13 @@ function startDirectStream(
   track: Playable,
   videoId: string,
   resolved: YtResolvedStream,
-  at: number,
-  token: number,
-  playAfterResolve: boolean,
 ): void {
   const deck = A();
   settleBlend();
   stopDeck(B());
   deck.trackId = track.id;
   deck.el.src = resolved.audioUrl;
+  claimDeck(deck);
   deck.el.playbackRate = rate();
   deck.el.load();
   graph();
@@ -1224,16 +1328,6 @@ function startDirectStream(
     deck.level.gain.setTargetAtTime(1, ctx.currentTime, 0.05);
   if (deck.fade && ctx)
     deck.fade.gain.setTargetAtTime(1, ctx.currentTime, 0.05);
-  const start = () => {
-    if (token !== streamToken || !streaming || embedStream) return;
-    if (Number.isFinite(at) && at > 0 && Number.isFinite(deck.el.duration))
-      deck.el.currentTime = Math.min(at, Math.max(0, deck.el.duration - 0.1));
-    if (playAfterResolve && deck.el.paused)
-      void deck.el.play().catch(() => void fallbackDirectStream(true));
-    else if (!playAfterResolve) deck.el.pause();
-  };
-  deck.el.addEventListener('loadedmetadata', start, { once: true });
-  if (deck.el.readyState >= 1) start();
   setDirectVideo({
     active: true,
     videoId,
@@ -1249,46 +1343,26 @@ function startDirectStream(
   progressAt = performance.now();
   set({
     duration: resolved.durationMs / 1000,
-    position: at,
     playing: false,
-    loading: true,
+    loading: wantsPlay,
   });
+  playDeck();
 }
 
-/**
- * Hands a direct stream that failed to YouTube's player, at the same place.
- * `play` says whether it should play there: it should whenever the listener
- * asked for the song to play, including while it was still loading, or the
- * song would sit cued and Play would only try the failed stream again.
- */
-async function fallbackDirectStream(
-  play = state.playing || state.loading,
-): Promise<void> {
-  if (!streaming || embedStream) return;
-  const token = streamToken;
+/** Hands a failed direct stream to YouTube's player at the current place. */
+async function fallbackDirectStream(): Promise<void> {
+  if (!streaming || embedStream || !deckSource) return;
   const track = player.current();
   const videoId = track?.stream?.videoId;
   if (!track || !videoId) return;
   directFailed.add(videoId);
-  const position = Number.isFinite(A().el.currentTime)
-    ? A().el.currentTime
-    : state.position;
-  A().el.pause();
-  A().el.removeAttribute('src');
-  A().el.load();
+  const position = currentPosition();
+  beginSource(position, wantsPlay);
+  streamStarted = false;
+  endedFor = null;
+  stopDeck(A());
   releaseDirectStream();
-  if (token !== streamToken) return;
-  embedStream = true;
-  youtubeEmbed.setVolume(state.volume);
-  youtubeEmbed.load(videoId, Math.max(0, position), play, true);
-  loadedId = track.id;
-  progressAt = performance.now();
-  set({
-    position: Math.max(0, position),
-    loading: play,
-    playing: play,
-    error: false,
-  });
+  startEmbed(track, videoId, position, true);
 }
 
 async function directVideoFailed(failedLeaseId: string | null): Promise<void> {
@@ -1306,13 +1380,7 @@ async function directVideoFailed(failedLeaseId: string | null): Promise<void> {
     .sort((a, b) => b - a)[0];
   if (!directRetryUsed && lower) {
     directRetryUsed = true;
-    await loadStream(
-      track,
-      true,
-      A().el.currentTime || state.position,
-      true,
-      lower,
-    );
+    await loadStream(track, true, currentPosition(), true, lower, wantsPlay);
     return;
   }
   await fallbackDirectStream();
@@ -1359,13 +1427,19 @@ function leaveCopy(): void {
 }
 
 /** Plays a stream's offline copy on the deck from `at` seconds; YouTube's player stops. */
-function playCopy(track: Playable, videoId: string, at: number): void {
+function playCopy(
+  track: Playable,
+  videoId: string,
+  at: number,
+  play: boolean,
+): void {
+  beginSource(at, play);
   if (streaming) {
     streaming = false;
-    streamToken++;
     if (embedStream) youtubeEmbed.pause();
     else A().el.pause();
     releaseDirectStream();
+    youtubeEmbed.invalidate();
     embedStream = false;
   }
   settleBlend();
@@ -1375,19 +1449,21 @@ function playCopy(track: Playable, videoId: string, at: number): void {
   deck.trackId = track.id;
   loadedId = track.id;
   deck.el.src = `media://offline/${videoId}`;
-  deck.el.currentTime = at;
+  claimDeck(deck);
+  deck.el.load();
   set({
     position: at,
     error: false,
     offline: false,
     fromCopy: true,
-    loading: true,
+    playing: false,
+    loading: play,
   });
   graph();
   // Loudness is measured for library files only.
   if (deck.level && ctx)
     deck.level.gain.setTargetAtTime(1, ctx.currentTime, 0.05);
-  void deck.el.play().catch(() => set({ playing: false, loading: false }));
+  playDeck();
 }
 
 /** Back online (lib/connection.ts): a song paused for want of a connection carries on where it stopped. */
@@ -1403,11 +1479,8 @@ onBack(() => {
 
 /** Pauses with "You're offline" on the song; onBack above starts it again. */
 function goneOffline(): void {
-  if (streaming && embedStream) youtubeEmbed.pause();
-  else if (streaming) A().el.pause();
-  set({ playing: false, loading: false, offline: true });
-  reportListening();
-  persist();
+  pauseAll();
+  set({ offline: true });
   markDown();
 }
 
@@ -1421,9 +1494,13 @@ function skipOffline(): void {
     // Nothing can play: wait on the song the listener chose, not the last one tried.
     const chosen = state.queue[skipFrom];
     if (chosen && skipFrom !== state.index) {
+      const position = points.get(chosen.id) ?? 0;
+      beginSource(position, false);
+      loadedId = null;
       set({
         index: skipFrom,
-        position: points.get(chosen.id) ?? 0,
+        loadRevision: state.loadRevision + 1,
+        position,
         duration: chosen.durationMs / 1000,
       });
       updateMediaSession(chosen);
@@ -1439,38 +1516,50 @@ async function streamStuck(): Promise<void> {
   const track = player.current();
   const id = track?.stream?.videoId ?? null;
   const token = streamToken;
-  if (!streaming || !track || !state.playing) return;
+  const before = progressAt;
+  const stillStuck = () =>
+    token === streamToken && wantsPlay && progressAt === before;
+  if (!streaming || !track || !wantsPlay) return;
   if (id && (await hasCopy(id))) {
-    if (token !== streamToken || !state.playing) return;
-    playCopy(track, id, state.position);
+    if (!stillStuck()) return;
+    playCopy(track, id, currentPosition(), true);
     return;
   }
   // Online, the song is only slow: the spinner stays and YouTube carries on.
-  if (await checkNow()) return;
-  if (token !== streamToken || !state.playing) return;
+  if (!stillStuck() || (await checkNow()) || !stillStuck()) return;
   // A song that never started is passed over; one cut short waits where it is.
   if (streamStarted) goneOffline();
   else skipOffline();
 }
 
 setInterval(() => {
-  if (!streaming || !state.playing || state.offline || checkingStuck) return;
+  if (
+    !streaming ||
+    !wantsPlay ||
+    state.offline ||
+    (!embedStream && !deckSource) ||
+    checkingStuck
+  )
+    return;
   const limit = !streamStarted
     ? START_MS
     : isDown()
       ? STALL_OFFLINE_MS
       : STALL_MS;
   if (performance.now() - progressAt < limit) return;
+  const token = streamToken;
+  const before = progressAt;
   checkingStuck = true;
   void streamStuck().finally(() => {
     checkingStuck = false;
-    progressAt = performance.now();
+    if (token === streamToken && progressAt === before)
+      progressAt = performance.now();
   });
 }, 500);
 
 // With a copy at hand, there's no need to wait for YouTube's buffer to run out.
 window.addEventListener('offline', () => {
-  if (streaming && state.playing) progressAt = 0;
+  if (streaming && wantsPlay) progressAt = 0;
 });
 
 /** Asks for the playing stream's copy once it has played a moment. */
@@ -1539,7 +1628,7 @@ function countListening(): void {
   const length = state.duration * 1000 || track.durationMs;
   listenPosMs = state.position * 1000;
   listenLengthMs = length;
-  const counted = tick(listening, now, state.playing, length);
+  const counted = tick(listening, now, state.playing && !state.loading, length);
   // A song left unfinished is still the last one played: it joins Recently
   // played once it can be picked up again, and moves up when it counts.
   const resumable =
@@ -1595,18 +1684,26 @@ window.addEventListener('pagehide', () => {
 });
 
 youtubeEmbed.on({
-  playing: (playing, buffering) => {
+  commandsSent: () => {
     if (!streaming || !embedStream) return;
-    set({ playing, loading: playing && buffering });
-    // Out of sound mid-song: look for the copy now rather than after a silence.
-    // (Not just after a seek, which buffers too.)
-    if (playing && buffering && streamStarted && askedAt === 0) progressAt = 0;
-    if (!playing) {
-      reportListening();
-      persist();
-    }
-    // YouTube's player goes back to normal speed for each new video.
-    if (playing) youtubeEmbed.setSpeed(rate());
+    const now = performance.now();
+    playbackSeek.sentToEmbed(now);
+    progressAt = now;
+  },
+  playing: (playing, buffering) => {
+    if (!streaming || !embedStream || !wantsPlay) return;
+    if (buffering || !playing) streamTicks = 0;
+    // An old paused/cued report can arrive during a seek or startup.
+    set({ playing, loading: buffering || !playing });
+    // Out of sound mid-song: look for the copy now rather than after a seek.
+    if (
+      playing &&
+      buffering &&
+      streamStarted &&
+      playbackSeek.target === null &&
+      progressAt > 0
+    )
+      progressAt = 0;
   },
   // Some YouTube Music rows name no artist; the player knows the channel.
   author: (videoId, name) => {
@@ -1616,28 +1713,33 @@ youtubeEmbed.on({
     queue[state.index] = { ...track, artist: primaryArtist(name) };
     set({ queue });
   },
-  time: (position, duration) => {
-    if (!streaming || !embedStream) return;
+  time: (position, duration, cued) => {
+    // A queued video can report its old position until playback actually starts.
+    if (!streaming || !embedStream || cued) return;
+    const now = performance.now();
+    const wasPending = playbackSeek.target !== null;
+    if (!playbackSeek.acceptEmbed(position, now, rate())) return;
+    streamTimeAt = now;
+    const moved = wantsPlay && !wasPending && position > state.position;
     if (
-      performance.now() - askedAt < ASK_HOLD_MS &&
-      Math.abs(position - askedPlace) > 3
+      wantsPlay &&
+      !embedReachedEnd(false, position, duration || state.duration)
     )
-      return;
-    askedAt = 0;
-    streamTimeAt = performance.now();
-    // A report that hasn't moved on is a video still buffering.
-    const moved = position > state.position;
+      endedFor = null;
     streamTicks = moved ? streamTicks + 1 : 0;
     if (moved) {
-      progressAt = streamTimeAt;
+      progressAt = now;
       if (!streamStarted) {
         streamStarted = true;
         offlineSkips = 0;
         keepSoon(streamToken);
       }
-      if (state.loading) set({ loading: false });
     }
-    set({ position, ...(duration > 0 && { duration }) });
+    set({
+      position,
+      ...(moved && { playing: true, loading: false }),
+      ...(Number.isFinite(duration) && duration > 0 && { duration }),
+    });
     notePlace();
     countListening();
     if (Date.now() - lastSaved > 5_000) {
@@ -1648,15 +1750,22 @@ youtubeEmbed.on({
   ended: () => {
     const id = youtubeEmbed.current();
     // YouTube reports the end twice (state change and info); act once.
-    if (!streaming || !embedStream || endedFor === id) return;
-    // The second report can land after the next video was asked for: it is
-    // the last song's end, not this one's.
-    if (askedAt !== 0 && performance.now() - askedAt < ASK_HOLD_MS) return;
+    if (
+      !streaming ||
+      !embedStream ||
+      !wantsPlay ||
+      endedFor === id ||
+      !embedReachedEnd(
+        playbackSeek.target !== null,
+        state.position,
+        state.duration,
+      )
+    )
+      return;
     endedFor = id;
     if (sleepAtSongEnd()) return;
     if (state.repeat === 'one') {
-      endedFor = null;
-      youtubeEmbed.seek(0);
+      seekCurrent(0);
       youtubeEmbed.play();
     } else advance();
   },
@@ -1675,38 +1784,45 @@ youtubeEmbed.on({
       !isDown()
     ) {
       directFirst = id;
-      void loadStream(track, true, state.position, true);
+      void loadStream(track, true, state.position, true, undefined, wantsPlay);
       return;
     }
+    const skip = wantsPlay;
+    wantsPlay = false;
     set({ error: true, playing: false, loading: false });
-    skipSoon(streamToken);
+    if (skip) skipSoon(streamToken);
   },
 });
 
 function load(track: Playable, autoplay: boolean, at = 0): void {
   closeListen();
+  set({ loadRevision: state.loadRevision + 1 });
   if (autoplay) void extendQueue();
   if (isStream(track)) {
     void loadStream(track, autoplay, at);
     return;
   }
+  const position = seekPosition(at, track.durationMs / 1000);
+  beginSource(position, autoplay);
   leaveCopy();
   if (streaming) {
     streaming = false;
-    streamToken++;
     if (embedStream) youtubeEmbed.pause();
-    else A().el.pause();
     releaseDirectStream();
+    youtubeEmbed.invalidate();
     embedStream = false;
   }
   settleBlend();
   const deck = A();
+  deck.el.pause();
   deck.trackId = track.id;
   loadedId = track.id;
   deck.el.src = trackUrl(track.id);
-  deck.el.currentTime = at;
+  claimDeck(deck);
+  deck.el.load();
   set({
-    position: at,
+    position,
+    playing: false,
     duration: track.durationMs / 1000,
     error: false,
     offline: false,
@@ -1716,7 +1832,7 @@ function load(track: Playable, autoplay: boolean, at = 0): void {
   if (autoplay) {
     graph();
     applyLevel(deck, track.id);
-    void deck.el.play().catch(() => set({ playing: false }));
+    playDeck();
     if (isFile(track.id))
       void window.wavebit.library.recordPlay(track.id).catch(() => {});
     prefetchNext();
@@ -1724,46 +1840,49 @@ function load(track: Playable, autoplay: boolean, at = 0): void {
   persist();
 }
 
+function currentPosition(): number {
+  if (playbackSeek.target !== null) return playbackSeek.target;
+  const deck = A();
+  return deckReady(deck) ? deck.el.currentTime : state.position;
+}
+
 /** Plays the current song from where it is. */
 function resume(): void {
+  if (wantsPlay) return;
+  const track = player.current();
+  if (!track) return;
+  wantsPlay = true;
+  progressAt = performance.now();
+  streamTicks = 0;
+  set({ loading: true });
   if (streaming) {
-    if (!embedStream) {
-      const track = player.current();
-      if (!directVideo.active || state.offline || !A().el.currentSrc) {
-        if (track) void loadStream(track, true, state.position, true);
-      } else {
-        graph();
-        void A()
-          .el.play()
-          .catch(() => {});
-      }
-      return;
-    }
-    const track = player.current();
-    const loaded = youtubeEmbed.current();
-    // A restored queue hasn't asked YouTube for anything yet; a song that
-    // never started, or stopped for want of a connection, is asked for again.
     if (
-      track &&
-      (!loaded ||
-        loaded !== track.stream?.videoId ||
-        !streamStarted ||
-        state.offline)
-    )
-      void loadStream(track, true, state.position, true);
-    // The button answers at once; the embed's own state report confirms it.
-    else {
+      state.offline ||
+      (!deckSource && !embedStream && resolvingStream !== streamToken)
+    ) {
+      void loadStream(track, true, currentPosition(), true);
+    } else if (embedStream) {
       youtubeEmbed.play();
-      set({ playing: true });
+    } else if (deckSource) {
+      graph();
+      playDeck();
     }
     return;
   }
   settleBlend();
   graph();
   if (A().trackId && !onCopy) applyLevel(A(), A().trackId!);
-  void A()
-    .el.play()
-    .catch(() => {});
+  playDeck();
+}
+
+function setPlayIntent(play: boolean): void {
+  if (state.index < 0 || play === wantsPlay) return;
+  if (doors?.aloneToggle(play)) return;
+  // In a party a Play waits for the instant everyone starts at.
+  if (play && doors?.deferPlay()) return doors.intent();
+  if (play) resume();
+  else pauseAll();
+  doors?.intent();
 }
 
 function startList(
@@ -1783,6 +1902,9 @@ function startList(
 }
 
 export const player = {
+  getState(): PlayerState {
+    return state;
+  },
   /** Applies Settings › Playback; a level change takes effect on the playing song too. */
   configure(next: PlaybackOptions): void {
     const levelChanged =
@@ -1827,22 +1949,12 @@ export const player = {
     startList(list, Math.floor(Math.random() * list.length), source, 0);
   },
   toggle(): void {
-    if (state.index < 0) return;
-    const wantPlay = streaming ? !state.playing : A().el.paused;
-    if (doors?.aloneToggle(wantPlay)) return;
-    // In a party a Play waits for the instant everyone starts at.
-    if (wantPlay && doors?.deferPlay()) return doors.intent();
-    if (wantPlay) resume();
-    else pauseAll();
-    doors?.intent();
+    setPlayIntent(!wantsPlay);
   },
   next(): void {
     const next = following();
     if (!next) {
-      if (streaming && embedStream) youtubeEmbed.pause();
-      else if (streaming) A().el.pause();
-      settleBlend();
-      A().el.pause();
+      pauseAll();
       return;
     }
     if (next.index === null) {
@@ -1852,50 +1964,22 @@ export const player = {
     load(next.track, true);
   },
   previous(): void {
-    settleBlend();
-    const restart = () =>
-      streaming && embedStream
-        ? youtubeEmbed.seek(0)
-        : (A().el.currentTime = 0);
     // Past ten seconds, Previous restarts the song (BitChord's BACK_RESTARTS_AFTER_SEC).
-    if ((streaming ? state.position : A().el.currentTime) > 10) {
+    if (currentPosition() > 10) {
       leaving = 'jump';
-      restart();
+      seekCurrent(0);
       return;
     }
     const prev = step(-1);
     if (prev < 0) {
       leaving = 'jump';
-      restart();
+      seekCurrent(0);
       return;
     }
     set({ index: prev });
     load(state.queue[prev]!, true);
   },
-  seek(seconds: number): void {
-    if (!Number.isFinite(seconds)) return;
-    if (streaming) {
-      if (!embedStream) {
-        A().el.currentTime = Math.max(
-          0,
-          Math.min(seconds, A().el.duration || seconds),
-        );
-        set({ position: A().el.currentTime });
-        notePlace();
-        persist();
-        return;
-      }
-      asked(Math.max(0, seconds));
-      youtubeEmbed.seek(Math.max(0, seconds));
-      set({ position: Math.max(0, seconds) });
-      notePlace();
-      persist();
-      return;
-    }
-    settleBlend();
-    const el = A().el;
-    el.currentTime = Math.max(0, Math.min(seconds, el.duration || seconds));
-  },
+  seek: seekCurrent,
   setVolume(volume: number): void {
     const v = Math.max(0, Math.min(1, volume));
     if (master && ctx) master.gain.setTargetAtTime(v, ctx.currentTime, 0.02);
@@ -2012,14 +2096,7 @@ export const player = {
     selectedVideoHeight = height;
     directRetryUsed = false;
     const cap = height ?? autoVideoHeight();
-    void loadStream(
-      track,
-      true,
-      A().el.currentTime || state.position,
-      true,
-      cap,
-      state.playing,
-    );
+    void loadStream(track, true, currentPosition(), true, cap, wantsPlay);
   },
   directVideoFailed(leaseId: string | null): void {
     void directVideoFailed(leaseId);
@@ -2169,47 +2246,38 @@ export const partyPlayer = {
   },
   play: resume,
   pause: pauseAll,
-  seekTo(seconds: number): void {
-    if (!streaming) {
-      settleBlend();
-      A().el.currentTime = seconds;
-      return;
-    }
-    if (!embedStream) {
-      A().el.currentTime = Math.max(0, seconds);
-      asked(seconds);
-      set({ position: Math.max(0, seconds) });
-      return;
-    }
-    // Before the video is asked for, the place is only written down.
-    const loaded = youtubeEmbed.current();
-    if (loaded && loaded === player.current()?.stream?.videoId)
-      youtubeEmbed.seek(seconds);
-    asked(seconds);
-    streamTimeAt = performance.now();
-    set({ position: seconds });
-  },
-  /** Where the song is right now. YouTube reports a few times a second, so the gap is counted in. */
+  seekTo: seekCurrent,
+  /** Where the song is right now. The iframe only reports a few times a second. */
   positionMs(): number {
-    if (!streaming) return A().el.currentTime * 1000;
-    if (!embedStream) return A().el.currentTime * 1000;
-    // Nothing is counted in until the video has reported from the place asked for.
+    if (!streaming || !embedStream) return currentPosition() * 1000;
+    const elapsed = performance.now() - streamTimeAt;
     const since =
-      state.playing && askedAt === 0
-        ? Math.min(500, performance.now() - streamTimeAt)
+      state.playing &&
+      !state.loading &&
+      playbackSeek.target === null &&
+      streamTicks >= 2 &&
+      elapsed <= 500
+        ? elapsed * rate()
         : 0;
     return state.position * 1000 + since;
   },
   /** Playing, or on its way to. */
-  wantsPlaying: (): boolean => state.playing,
+  wantsPlaying: (): boolean => wantsPlay,
   /** Played by YouTube's player, which takes a moment to carry on after a seek. */
-  isStream: (): boolean => streaming,
+  isEmbed: (): boolean => streaming && embedStream,
   /** Really sounding, so its position can be compared with the party's. */
   settled(): boolean {
-    if (!state.playing) return false;
-    if (streaming && embedStream) return streamTicks >= 2;
-    const el = A().el;
-    return !el.paused && !el.seeking && el.readyState >= 3;
+    if (!state.playing || state.loading || playbackSeek.target !== null)
+      return false;
+    if (streaming && embedStream)
+      return streamTicks >= 2 && performance.now() - streamTimeAt <= 500;
+    const deck = A();
+    return (
+      deckReady(deck) &&
+      !deck.el.paused &&
+      !deck.el.seeking &&
+      deck.el.readyState >= 3
+    );
   },
   /** Entering or leaving a party changes which speed applies. */
   applyRate: applySpeed,
@@ -2238,35 +2306,33 @@ export const partyPlayer = {
       autoplayStart: stash.autoplayStart,
     });
     load(track, false, stash.position);
-    // Loading a file resets its deck without a pause event.
-    set({ playing: false });
   },
 };
 
 // Every event is filtered to the deck that is current; the other deck is either
 // idle or the song fading out.
 for (const deck of decks) {
-  // Ignore stale deck events only while the iframe owns the current stream.
-  const current = () => deck === A() && (!streaming || !embedStream);
-  deck.el.addEventListener('play', () => current() && set({ playing: true }));
-  deck.el.addEventListener('playing', () => {
+  const current = () => deck === A() && deckReady(deck);
+  deck.el.addEventListener('loadedmetadata', () => {
     if (!current()) return;
+    applyDeckSeek(deck);
+    playDeck();
+  });
+  deck.el.addEventListener('playing', () => {
+    if (!current() || !wantsPlay || deck.el.paused) return;
     offlineSkips = 0;
-    if (state.loading) set({ loading: false });
+    set({ playing: true, loading: false });
   });
   // Out of sound to play: still starting, or reading more of the file.
   deck.el.addEventListener('waiting', () => {
-    if (current() && !deck.el.paused) set({ loading: true });
+    if (current() && wantsPlay && !deck.el.paused) {
+      streamTicks = 0;
+      set({ loading: true });
+    }
   });
-  deck.el.addEventListener('pause', () => {
-    if (!current() || state.blending) return;
-    set({ playing: false, loading: false });
-    reportListening();
-    persist();
-  });
-  // A seek while paused is where the song should carry on from.
   deck.el.addEventListener('seeked', () => {
-    if (!current() || !deck.el.paused) return;
+    if (!current() || deck.el.seeking) return;
+    playbackSeek.acceptDeck();
     set({ position: deck.el.currentTime });
     notePlace();
     persist();
@@ -2276,23 +2342,24 @@ for (const deck of decks) {
       set({ duration: deck.el.duration });
   });
   deck.el.addEventListener('timeupdate', () => {
-    if (!current()) return;
+    if (!current() || deck.el.seeking || playbackSeek.target !== null) return;
+    const moved = deck.el.currentTime > state.position;
     set({ position: deck.el.currentTime });
-    if (streaming && !embedStream) {
-      streamTicks++;
+    if (streaming && moved && wantsPlay && !deck.el.paused) {
       progressAt = performance.now();
       if (!streamStarted && deck.el.currentTime > 0) {
         streamStarted = true;
         offlineSkips = 0;
         keepSoon(streamToken);
       }
-      if (state.loading && !deck.el.seeking) set({ loading: false });
     }
     notePlace();
     countListening();
     const remaining = (deck.el.duration || 0) - deck.el.currentTime;
     if (
       options.crossfade > 0 &&
+      !streaming &&
+      !onCopy &&
       // A blend plays two songs at once; a party is in one place.
       !doors?.inParty() &&
       !state.blending &&
@@ -2310,25 +2377,33 @@ for (const deck of decks) {
     }
   });
   deck.el.addEventListener('ended', () => {
-    if (!current()) return;
+    if (!current() || !wantsPlay || !deck.el.ended) return;
     if (sleepAtSongEnd()) return;
     if (state.repeat === 'one') {
-      deck.el.currentTime = 0;
-      void deck.el.play();
+      seekCurrent(0);
+      playDeck();
     } else advance();
   });
   // A file deleted since the last scan: say so.
   deck.el.addEventListener('error', () => {
-    if (!current() || !deck.trackId) return;
+    if (
+      deckSource?.deck !== deck ||
+      !deck.el.error ||
+      deck.el.src !== deckSource.url
+    )
+      return;
     if (streaming && !embedStream) void fallbackDirectStream();
-    else set({ error: true, playing: false, loading: false });
+    else {
+      wantsPlay = false;
+      set({ error: true, playing: false, loading: false });
+    }
   });
 }
 
 if ('mediaSession' in navigator) {
   const ms = navigator.mediaSession;
-  ms.setActionHandler('play', () => player.toggle());
-  ms.setActionHandler('pause', () => player.toggle());
+  ms.setActionHandler('play', () => setPlayIntent(true));
+  ms.setActionHandler('pause', () => setPlayIntent(false));
   ms.setActionHandler('nexttrack', () => player.next());
   ms.setActionHandler('previoustrack', () => player.previous());
   ms.setActionHandler(

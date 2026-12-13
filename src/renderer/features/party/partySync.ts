@@ -491,7 +491,7 @@ function reconcile(): void {
   if (!shouldSeek(drift, state, ahead, performance.now())) return;
   // Keep both local files and streams at normal speed. A stream seek is aimed
   // ahead to account for the embed's variable seek latency.
-  const lag = partyPlayer.isStream() ? STREAM_SEEK_LAG_MS : 0;
+  const lag = partyPlayer.isEmbed() ? STREAM_SEEK_LAG_MS : 0;
   partyPlayer.seekTo((want + lag) / 1000);
 }
 
